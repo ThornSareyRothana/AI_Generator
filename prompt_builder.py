@@ -1361,6 +1361,246 @@ def estimate_prompt_tokens(prompt: str) -> int:
     return max(1, round(len(words) * 1.3))
 
 
+_PHOTOREAL_CAMERA_FALLBACK = (
+    "candid 35mm film photography, Leica M6 look, natural skin texture, shallow depth of field"
+)
+_NIGHT_LIGHTING_FALLBACK = (
+    "silvery blue moonlight paired with warm glowing paper lantern light"
+)
+_VIDEO_STATIC_CAMERA_FALLBACK = "locked-off tripod shot keeping composition steady"
+_VIDEO_MOVING_CAMERA_FALLBACK = "smooth slow dolly-in toward subject"
+
+
+def _strip_clauses_matching(
+    text: str,
+    *,
+    markers: tuple[str, ...] = (),
+    pattern: re.Pattern[str] | None = None,
+) -> str:
+    """Removes comma-separated clauses from `text` matching any substring marker or regex."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    kept: list[str] = []
+    for piece in _split_top_level_commas(raw):
+        low = piece.lower()
+        if markers and any(m in low for m in markers):
+            continue
+        if pattern is not None and pattern.search(piece):
+            continue
+        kept.append(piece)
+    return ", ".join(kept)
+
+
+def _suggest_stylized_art_style(text: str) -> str:
+    low = (text or "").lower()
+    if "donghua" in low:
+        return "Donghua (3D Chinese Animation)"
+    if "ghibli" in low or "watercolor" in low:
+        return "Studio Ghibli Anime"
+    if "anime" in low or "cel shading" in low:
+        return "Anime (Japanese 2D)"
+    if "cartoon" in low:
+        return "3D Cartoon (Pixar / Disney)"
+    return "Semi-Realistic CG / Game Art"
+
+
+def _suggest_stylized_video_style(text: str) -> str:
+    low = (text or "").lower()
+    if "anime" in low:
+        return "Japanese 2D Anime"
+    return "Donghua (3D Chinese Animation)"
+
+
+def apply_conflict_fix_to_values(
+    fields: dict[str, str],
+    extra_prompt: str,
+    fix: dict[str, Any],
+) -> tuple[dict[str, str], str]:
+    """Applies a single structured conflict fix dict to `(fields, extra_prompt)`."""
+    updated_fields = dict(fields)
+    for k, v in (fix.get("field_updates") or {}).items():
+        updated_fields[k] = str(v or "")
+
+    updated_extra = extra_prompt or ""
+    strip_markers = tuple(fix.get("strip_extra_markers") or ())
+    strip_pattern = fix.get("strip_extra_pattern")
+    if strip_markers or strip_pattern is not None:
+        updated_extra = _strip_clauses_matching(
+            updated_extra,
+            markers=strip_markers,
+            pattern=strip_pattern,
+        )
+    elif fix.get("extra_prompt") is not None:
+        updated_extra = str(fix["extra_prompt"])
+    return updated_fields, updated_extra
+
+
+def detect_prompt_conflicts_detailed(
+    fields: dict[str, str],
+    extra_prompt: str = "",
+    *,
+    priority_fields: list[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Detects Text-to-Image builder conflicts along with 1-click resolution actions."""
+    clean = {k: (v or "").strip() for k, v in fields.items()}
+    prio_set = set(normalize_priority_fields(priority_fields, IMAGE_PRIORITY_OPTIONS))
+    conflicts: list[dict[str, Any]] = []
+
+    pose_grp = _detect_posture_group(clean.get("pose", ""))
+    action_grp = _detect_posture_group(clean.get("action", ""))
+    if pose_grp and action_grp and pose_grp != action_grp:
+        prefer_pose = "pose" in prio_set and "action" not in prio_set
+        keep_action_fix = {
+            "id": "clear_pose",
+            "label": "Keep Action (clear Pose)",
+            "icon": ":material/check:",
+            "field_updates": {"pose": ""},
+        }
+        keep_pose_fix = {
+            "id": "clear_action",
+            "label": "Keep Pose (clear Action)",
+            "icon": ":material/accessibility_new:",
+            "field_updates": {"action": ""},
+        }
+        if prefer_pose:
+            msg = (
+                f"Pose ({pose_grp}) conflicts with Action ({action_grp}) — "
+                "Smart Prompt Accuracy automatically prioritizes Pose (High Priority)."
+            )
+            fixes = [keep_pose_fix, keep_action_fix]
+        else:
+            msg = (
+                f"Pose ({pose_grp}) conflicts with Action ({action_grp}) — "
+                "Smart Prompt Accuracy automatically prioritizes Action."
+            )
+            fixes = [keep_action_fix, keep_pose_fix]
+        conflicts.append({"id": "pose_vs_action", "message": msg, "fixes": fixes})
+
+    art_style = clean.get("art_style", "")
+    style_txt = clean.get("style", "")
+    extra_txt = (extra_prompt or "").strip()
+    style_has_cgi = any(m in style_txt.lower() for m in _CGI_OR_STYLIZED_MARKERS)
+    extra_has_cgi = any(m in extra_txt.lower() for m in _CGI_OR_STYLIZED_MARKERS)
+    if art_style in _PHOTOREAL_ART_STYLES and (style_has_cgi or extra_has_cgi):
+        style_and_extra = f"{style_txt} {extra_txt}"
+        suggested_style = _suggest_stylized_art_style(style_and_extra)
+        fixes = []
+        if style_has_cgi and extra_has_cgi:
+            fixes.append(
+                {
+                    "id": "align_photoreal_both",
+                    "label": "Keep Photorealistic (fix Camera & Extra Details)",
+                    "icon": ":material/photo_camera:",
+                    "field_updates": {"style": _PHOTOREAL_CAMERA_FALLBACK},
+                    "strip_extra_markers": _CGI_OR_STYLIZED_MARKERS,
+                }
+            )
+        elif style_has_cgi:
+            fixes.append(
+                {
+                    "id": "use_photoreal_camera",
+                    "label": "Use 35mm Photoreal Camera",
+                    "icon": ":material/photo_camera:",
+                    "field_updates": {"style": _PHOTOREAL_CAMERA_FALLBACK},
+                }
+            )
+            fixes.append(
+                {
+                    "id": "clear_camera_finish",
+                    "label": "Clear Camera & Finish",
+                    "icon": ":material/clear:",
+                    "field_updates": {"style": ""},
+                }
+            )
+        else:
+            fixes.append(
+                {
+                    "id": "strip_cgi_extra",
+                    "label": "Remove CGI/Stylized from Extra Details",
+                    "icon": ":material/auto_fix_high:",
+                    "field_updates": {},
+                    "strip_extra_markers": _CGI_OR_STYLIZED_MARKERS,
+                }
+            )
+        fixes.append(
+            {
+                "id": "switch_art_style",
+                "label": f"Switch Art Style → {suggested_style}",
+                "icon": ":material/palette:",
+                "field_updates": {"art_style": suggested_style},
+            }
+        )
+        conflicts.append(
+            {
+                "id": "photoreal_vs_stylized",
+                "message": (
+                    "Art Style is photorealistic, but Camera & Finish or Extra Details asks for CGI/3D/illustrated rendering — "
+                    "aligning both improves prompt accuracy."
+                ),
+                "fixes": fixes,
+            }
+        )
+    elif (
+        art_style
+        and art_style in ART_STYLE_OPTIONS
+        and art_style not in _PHOTOREAL_ART_STYLES
+        and any(marker in style_txt.lower() for marker in _CAMERA_PHOTO_MARKERS)
+    ):
+        conflicts.append(
+            {
+                "id": "stylized_vs_photo_camera",
+                "message": (
+                    f"Art Style is '{art_style}', while Camera & Finish specifies literal film photography — "
+                    "clear Camera & Finish if the output looks too photographic."
+                ),
+                "fixes": [
+                    {
+                        "id": "clear_photo_camera",
+                        "label": "Clear Camera & Finish",
+                        "icon": ":material/clear:",
+                        "field_updates": {"style": ""},
+                    },
+                    {
+                        "id": "switch_realistic_style",
+                        "label": "Switch Art Style → Realistic (Photorealistic)",
+                        "icon": ":material/photo_camera:",
+                        "field_updates": {"art_style": "Realistic (Photorealistic)"},
+                    },
+                ],
+            }
+        )
+
+    bg_and_extra = f"{clean.get('background', '')} {extra_txt}"
+    lighting_txt = clean.get("lighting", "")
+    if _NIGHT_SCENE_RE.search(bg_and_extra) and _DAY_LIGHTING_RE.search(lighting_txt):
+        conflicts.append(
+            {
+                "id": "night_vs_day_lighting",
+                "message": (
+                    "Background asks for a night/moonlit scene while Lighting specifies daytime sunlight — "
+                    "aligning both improves scene accuracy."
+                ),
+                "fixes": [
+                    {
+                        "id": "use_night_lighting",
+                        "label": "Switch Lighting → Night / Moonlight",
+                        "icon": ":material/dark_mode:",
+                        "field_updates": {"lighting": _NIGHT_LIGHTING_FALLBACK},
+                    },
+                    {
+                        "id": "clear_lighting",
+                        "label": "Clear Lighting",
+                        "icon": ":material/clear:",
+                        "field_updates": {"lighting": ""},
+                    },
+                ],
+            }
+        )
+
+    return conflicts
+
+
 def detect_prompt_conflicts(
     fields: dict[str, str],
     extra_prompt: str = "",
@@ -1368,53 +1608,12 @@ def detect_prompt_conflicts(
     priority_fields: list[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
     """Detects contradictory Text-to-Image builder settings that hurt prompt accuracy."""
-    clean = {k: (v or "").strip() for k, v in fields.items()}
-    prio_set = set(normalize_priority_fields(priority_fields, IMAGE_PRIORITY_OPTIONS))
-    warnings: list[str] = []
-
-    pose_grp = _detect_posture_group(clean.get("pose", ""))
-    action_grp = _detect_posture_group(clean.get("action", ""))
-    if pose_grp and action_grp and pose_grp != action_grp:
-        if "pose" in prio_set and "action" not in prio_set:
-            warnings.append(
-                f"Pose ({pose_grp}) conflicts with Action ({action_grp}) — "
-                "Smart Prompt Accuracy automatically prioritizes Pose (High Priority)."
-            )
-        else:
-            warnings.append(
-                f"Pose ({pose_grp}) conflicts with Action ({action_grp}) — "
-                "Smart Prompt Accuracy automatically prioritizes Action."
-            )
-
-    art_style = clean.get("art_style", "")
-    style_and_extra = f"{clean.get('style', '')} {extra_prompt or ''}".lower()
-    if art_style in _PHOTOREAL_ART_STYLES and any(
-        marker in style_and_extra for marker in _CGI_OR_STYLIZED_MARKERS
-    ):
-        warnings.append(
-            "Art Style is photorealistic, but Camera & Finish or Extra Details asks for CGI/3D/illustrated rendering — "
-            "aligning both improves prompt accuracy."
+    return [
+        c["message"]
+        for c in detect_prompt_conflicts_detailed(
+            fields, extra_prompt, priority_fields=priority_fields
         )
-    elif (
-        art_style
-        and art_style in ART_STYLE_OPTIONS
-        and art_style not in _PHOTOREAL_ART_STYLES
-        and any(marker in clean.get("style", "").lower() for marker in _CAMERA_PHOTO_MARKERS)
-    ):
-        warnings.append(
-            f"Art Style is '{art_style}', while Camera & Finish specifies literal film photography — "
-            "clear Camera & Finish if the output looks too photographic."
-        )
-
-    bg_and_extra = f"{clean.get('background', '')} {extra_prompt or ''}"
-    lighting_txt = clean.get("lighting", "")
-    if _NIGHT_SCENE_RE.search(bg_and_extra) and _DAY_LIGHTING_RE.search(lighting_txt):
-        warnings.append(
-            "Background asks for a night/moonlit scene while Lighting specifies daytime sunlight — "
-            "aligning both improves scene accuracy."
-        )
-
-    return warnings
+    ]
 
 
 def build_combined_prompt(fields: dict[str, str], extra_prompt: str = "") -> str:
@@ -2375,6 +2574,193 @@ def build_accurate_video_prompt(
     return ". ".join(sentences) + "."
 
 
+_VIDEO_STYLIZED_CONFLICT_MARKERS: tuple[str, ...] = (
+    "unreal engine",
+    "anime",
+    "donghua",
+    "3d render",
+)
+
+
+def detect_video_prompt_conflicts_detailed(
+    fields: dict[str, str],
+    extra_prompt: str = "",
+    *,
+    is_i2v: bool = False,
+) -> list[dict[str, Any]]:
+    """Detects Video Prompt Builder conflicts along with 1-click resolution actions."""
+    clean = {k: (v or "").strip() for k, v in fields.items()}
+    conflicts: list[dict[str, Any]] = []
+
+    if is_i2v and clean.get("video_subject"):
+        conflicts.append(
+            {
+                "id": "i2v_subject_ignored",
+                "message": (
+                    "Reference image is active — the 'Subject / Scene' dropdown is automatically ignored "
+                    "in Smart Video Prompt mode so your uploaded face and outfit stay intact."
+                ),
+                "fixes": [
+                    {
+                        "id": "clear_video_subject",
+                        "label": "Clear Subject / Scene",
+                        "icon": ":material/clear:",
+                        "field_updates": {"video_subject": ""},
+                    }
+                ],
+            }
+        )
+
+    cam_move = clean.get("camera_movement", "")
+    extra = extra_prompt or ""
+    if _STATIC_CAMERA_RE.search(cam_move) and _MOVING_CAMERA_RE.search(extra):
+        conflicts.append(
+            {
+                "id": "static_vs_moving_camera",
+                "message": (
+                    "Camera Movement is locked-off tripod, while Extra Details asks for moving camera motion."
+                ),
+                "fixes": [
+                    {
+                        "id": "switch_moving_cam",
+                        "label": "Use Moving Camera (Slow Dolly-In)",
+                        "icon": ":material/videocam:",
+                        "field_updates": {"camera_movement": _VIDEO_MOVING_CAMERA_FALLBACK},
+                    },
+                    {
+                        "id": "clear_cam_move",
+                        "label": "Clear Camera Movement",
+                        "icon": ":material/clear:",
+                        "field_updates": {"camera_movement": ""},
+                    },
+                    {
+                        "id": "strip_moving_extra",
+                        "label": "Keep Tripod (remove camera move from Extra Details)",
+                        "icon": ":material/auto_fix_high:",
+                        "field_updates": {},
+                        "strip_extra_pattern": _MOVING_CAMERA_RE,
+                    },
+                ],
+            }
+        )
+    elif _MOVING_CAMERA_RE.search(cam_move) and _STATIC_CAMERA_RE.search(extra):
+        conflicts.append(
+            {
+                "id": "moving_vs_static_camera",
+                "message": (
+                    "Camera Movement asks for motion, while Extra Details specifies a locked-off/static camera."
+                ),
+                "fixes": [
+                    {
+                        "id": "switch_static_cam",
+                        "label": "Use Locked-Off Tripod",
+                        "icon": ":material/videocam:",
+                        "field_updates": {"camera_movement": _VIDEO_STATIC_CAMERA_FALLBACK},
+                    },
+                    {
+                        "id": "clear_cam_move",
+                        "label": "Clear Camera Movement",
+                        "icon": ":material/clear:",
+                        "field_updates": {"camera_movement": ""},
+                    },
+                    {
+                        "id": "strip_static_extra",
+                        "label": "Keep Moving Camera (remove static from Extra Details)",
+                        "icon": ":material/auto_fix_high:",
+                        "field_updates": {},
+                        "strip_extra_pattern": _STATIC_CAMERA_RE,
+                    },
+                ],
+            }
+        )
+
+    v_style = clean.get("video_style", "")
+    v_cam = clean.get("video_camera", "")
+    cam_has_stylized = any(m in v_cam.lower() for m in _VIDEO_STYLIZED_CONFLICT_MARKERS)
+    extra_has_stylized = any(m in extra.lower() for m in _VIDEO_STYLIZED_CONFLICT_MARKERS)
+    if v_style in _STYLIZED_VIDEO_STYLE_NAMES and any(
+        m in v_cam.lower() for m in _LIVE_ACTION_CAMERA_MARKERS
+    ):
+        conflicts.append(
+            {
+                "id": "stylized_video_vs_live_camera",
+                "message": (
+                    f"Video Style is '{v_style}', while Camera & Lens specifies a live-action cinema sensor — "
+                    "clear Camera & Lens if frames drift too photographic."
+                ),
+                "fixes": [
+                    {
+                        "id": "clear_video_camera",
+                        "label": "Clear Camera & Lens",
+                        "icon": ":material/clear:",
+                        "field_updates": {"video_camera": ""},
+                    },
+                    {
+                        "id": "switch_cinematic_video",
+                        "label": "Switch Video Style → Cinematic Realistic Film",
+                        "icon": ":material/movie:",
+                        "field_updates": {"video_style": "Cinematic Realistic Film"},
+                    },
+                ],
+            }
+        )
+    elif (
+        v_style
+        and v_style not in _STYLIZED_VIDEO_STYLE_NAMES
+        and (cam_has_stylized or extra_has_stylized)
+    ):
+        suggested_v_style = _suggest_stylized_video_style(f"{v_cam} {extra}")
+        fixes: list[dict[str, Any]] = []
+        if cam_has_stylized and extra_has_stylized:
+            fixes.append(
+                {
+                    "id": "align_live_both",
+                    "label": "Keep Live-Action (clear Lens & strip Extra Details)",
+                    "icon": ":material/movie:",
+                    "field_updates": {"video_camera": ""},
+                    "strip_extra_markers": _VIDEO_STYLIZED_CONFLICT_MARKERS,
+                }
+            )
+        elif cam_has_stylized:
+            fixes.append(
+                {
+                    "id": "clear_video_camera",
+                    "label": "Clear Camera & Lens",
+                    "icon": ":material/clear:",
+                    "field_updates": {"video_camera": ""},
+                }
+            )
+        else:
+            fixes.append(
+                {
+                    "id": "strip_stylized_video_extra",
+                    "label": "Remove 3D/Anime from Extra Details",
+                    "icon": ":material/auto_fix_high:",
+                    "field_updates": {},
+                    "strip_extra_markers": _VIDEO_STYLIZED_CONFLICT_MARKERS,
+                }
+            )
+        fixes.append(
+            {
+                "id": "switch_video_style",
+                "label": f"Switch Video Style → {suggested_v_style}",
+                "icon": ":material/palette:",
+                "field_updates": {"video_style": suggested_v_style},
+            }
+        )
+        conflicts.append(
+            {
+                "id": "live_video_vs_stylized",
+                "message": (
+                    "Video Style is live-action realistic, while Camera & Lens or Extra Details asks for 3D/CGI/anime."
+                ),
+                "fixes": fixes,
+            }
+        )
+
+    return conflicts
+
+
 def detect_video_prompt_conflicts(
     fields: dict[str, str],
     extra_prompt: str = "",
@@ -2382,45 +2768,12 @@ def detect_video_prompt_conflicts(
     is_i2v: bool = False,
 ) -> list[str]:
     """Detects contradictory Video Prompt Builder settings that degrade Wan 2.2 accuracy."""
-    clean = {k: (v or "").strip() for k, v in fields.items()}
-    warnings: list[str] = []
-
-    if is_i2v and clean.get("video_subject"):
-        warnings.append(
-            "Reference image is active — the 'Subject / Scene' dropdown is automatically ignored "
-            "in Smart Video Prompt mode so your uploaded face and outfit stay intact."
+    return [
+        c["message"]
+        for c in detect_video_prompt_conflicts_detailed(
+            fields, extra_prompt, is_i2v=is_i2v
         )
-
-    cam_move = clean.get("camera_movement", "")
-    extra = extra_prompt or ""
-    if _STATIC_CAMERA_RE.search(cam_move) and _MOVING_CAMERA_RE.search(extra):
-        warnings.append(
-            "Camera Movement is locked-off tripod, while Extra Details asks for moving camera motion."
-        )
-    elif _MOVING_CAMERA_RE.search(cam_move) and _STATIC_CAMERA_RE.search(extra):
-        warnings.append(
-            "Camera Movement asks for motion, while Extra Details specifies a locked-off/static camera."
-        )
-
-    v_style = clean.get("video_style", "")
-    cam_and_extra = f"{clean.get('video_camera', '')} {extra}".lower()
-    if v_style in _STYLIZED_VIDEO_STYLE_NAMES and any(
-        m in clean.get("video_camera", "").lower() for m in _LIVE_ACTION_CAMERA_MARKERS
-    ):
-        warnings.append(
-            f"Video Style is '{v_style}', while Camera & Lens specifies a live-action cinema sensor — "
-            "clear Camera & Lens if frames drift too photographic."
-        )
-    elif (
-        v_style
-        and v_style not in _STYLIZED_VIDEO_STYLE_NAMES
-        and any(m in cam_and_extra for m in ("unreal engine", "anime", "donghua", "3d render"))
-    ):
-        warnings.append(
-            "Video Style is live-action realistic, while Camera & Lens or Extra Details asks for 3D/CGI/anime."
-        )
-
-    return warnings
+    ]
 
 
 def strip_video_motion_for_keyframe(prompt: str) -> str:

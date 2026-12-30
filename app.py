@@ -60,6 +60,7 @@ from prompt_builder import (
     VIDEO_FIELD_OPTIONS,
     VIDEO_PRIORITY_OPTIONS,
     apply_body_type_to_prompt,
+    apply_conflict_fix_to_values,
     apply_i2i_priority_to_prompt,
     build_accurate_prompt,
     build_accurate_video_prompt,
@@ -68,8 +69,8 @@ from prompt_builder import (
     build_combined_video_prompt,
     build_i2i_priority_negative_prompt,
     build_priority_negative_prompt,
-    detect_prompt_conflicts,
-    detect_video_prompt_conflicts,
+    detect_prompt_conflicts_detailed,
+    detect_video_prompt_conflicts_detailed,
     estimate_prompt_tokens,
     has_prompt_weights,
     load_saved_prompts,
@@ -1239,6 +1240,104 @@ def _render_priority_control(
     return list(selected), level
 
 
+def _apply_conflict_fix(
+    field_prefix: str,
+    persisted_fields_key: str,
+    prompt_key: str,
+    fix: dict,
+) -> None:
+    """Applies a single 1-click prompt conflict resolution in session state."""
+    cur_fields = {
+        k: (st.session_state.get(f"{field_prefix}_{k}") or "")
+        for k in (fix.get("field_updates") or {})
+    }
+    cur_extra = str(st.session_state.get(prompt_key) or "")
+    new_fields, new_extra = apply_conflict_fix_to_values(cur_fields, cur_extra, fix)
+    for k, v in new_fields.items():
+        st.session_state[f"{field_prefix}_{k}"] = v or None
+        if "_persisted_prompts" in st.session_state:
+            st.session_state["_persisted_prompts"].setdefault(persisted_fields_key, {})[k] = v
+    if new_extra != cur_extra:
+        st.session_state[prompt_key] = new_extra
+        if "_persisted_prompts" in st.session_state:
+            st.session_state["_persisted_prompts"][prompt_key] = new_extra
+    st.toast(f"Resolved: {fix['label']}")
+
+
+def _apply_all_conflict_fixes(
+    field_prefix: str,
+    persisted_fields_key: str,
+    prompt_key: str,
+    conflicts: list[dict],
+) -> None:
+    """Applies the primary recommended fix for every active prompt conflict."""
+    count = 0
+    for conflict in conflicts:
+        fixes = conflict.get("fixes") or []
+        if not fixes:
+            continue
+        fix = fixes[0]
+        cur_fields = {
+            k: (st.session_state.get(f"{field_prefix}_{k}") or "")
+            for k in (fix.get("field_updates") or {})
+        }
+        cur_extra = str(st.session_state.get(prompt_key) or "")
+        new_fields, new_extra = apply_conflict_fix_to_values(cur_fields, cur_extra, fix)
+        for k, v in new_fields.items():
+            st.session_state[f"{field_prefix}_{k}"] = v or None
+            if "_persisted_prompts" in st.session_state:
+                st.session_state["_persisted_prompts"].setdefault(persisted_fields_key, {})[k] = v
+        if new_extra != cur_extra:
+            st.session_state[prompt_key] = new_extra
+            if "_persisted_prompts" in st.session_state:
+                st.session_state["_persisted_prompts"][prompt_key] = new_extra
+        count += 1
+    if count:
+        st.toast(f"Auto-resolved {count} prompt conflict{'s' if count > 1 else ''}!")
+
+
+def _render_conflict_resolver(
+    prefix: str,
+    field_prefix: str,
+    persisted_fields_key: str,
+    prompt_key: str,
+    conflicts: list[dict],
+) -> None:
+    """Renders detected prompt conflicts with inline 1-click Resolve & Auto-Fix All actions."""
+    if not conflicts:
+        return
+    with st.container(border=True):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.badge(
+                f"{len(conflicts)} prompt conflict{'s' if len(conflicts) > 1 else ''}",
+                icon=":material/warning:",
+                color="orange",
+            )
+            if len(conflicts) >= 2:
+                st.button(
+                    "Auto-Fix All",
+                    icon=":material/auto_fix_high:",
+                    type="primary",
+                    key=f"{prefix}_fix_all_conflicts",
+                    on_click=_apply_all_conflict_fixes,
+                    args=(field_prefix, persisted_fields_key, prompt_key, conflicts),
+                )
+        for c_idx, conflict in enumerate(conflicts):
+            st.warning(conflict["message"], icon=":material/warning:")
+            fixes = conflict.get("fixes") or []
+            if fixes:
+                with st.container(horizontal=True):
+                    for f_idx, fix in enumerate(fixes):
+                        st.button(
+                            fix["label"],
+                            icon=fix.get("icon"),
+                            type="secondary",
+                            key=f"{prefix}_fix_{conflict['id']}_{fix['id']}_{c_idx}_{f_idx}",
+                            on_click=_apply_conflict_fix,
+                            args=(field_prefix, persisted_fields_key, prompt_key, fix),
+                        )
+
+
 def _render_prompt_builder() -> dict[str, str]:
     return _render_structured_builder(
         heading="Prompt Builder",
@@ -1331,10 +1430,12 @@ def _render_t2i_page(
                 if prio_neg:
                     neg_prompt = merge_negative_prompts(neg_prompt, prio_neg)
                     st.caption(f"Auto priority negatives added: {prio_neg}")
-            for conflict_msg in detect_prompt_conflicts(
+            t2i_conflicts = detect_prompt_conflicts_detailed(
                 builder_values, extra_prompt, priority_fields=priority_fields
-            ):
-                st.warning(conflict_msg)
+            )
+            _render_conflict_resolver(
+                "t2i", "t2i_field", "t2i_fields", "t2i_prompt", t2i_conflicts
+            )
         else:
             builder_values = dict(
                 st.session_state["_persisted_prompts"].get("t2i_fields") or {}
@@ -2120,10 +2221,12 @@ def _render_t2v_page() -> None:
                 if v_prio_neg:
                     neg_prompt = merge_negative_prompts(neg_prompt, v_prio_neg)
                     st.caption(f"Auto priority negatives added: {v_prio_neg}")
-            for v_conflict in detect_video_prompt_conflicts(
+            v_conflicts = detect_video_prompt_conflicts_detailed(
                 video_builder_values, video_prompt, is_i2v=bool(use_ref)
-            ):
-                st.warning(v_conflict)
+            )
+            _render_conflict_resolver(
+                "t2v", "t2v_field", "t2v_fields", "t2v_prompt", v_conflicts
+            )
         else:
             video_builder_values = dict(
                 st.session_state["_persisted_prompts"].get("t2v_fields") or {}

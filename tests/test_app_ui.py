@@ -800,3 +800,56 @@ def test_windows_ui_loads_with_diffusers_models_only(
         assert not at.exception
         v_sel = [w for w in at.selectbox if w.key == "t2v_model_key"][0]
         assert v_sel.value == "wan2.2-ti2v-5b-diffusers"
+
+
+def test_t2i_and_t2v_conflict_resolver_buttons_fix_conflicts_in_one_click(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved_path = tmp_path / "conflict_fix_prompts.json"
+    monkeypatch.setenv("STUDIO_SAVED_PROMPTS_PATH", str(saved_path))
+
+    at = AppTest.from_file(APP_PATH)
+    at.run(timeout=15)
+    assert not at.exception
+
+    # Trigger 2 simultaneous T2I conflicts: Pose vs Action + Photoreal vs Stylized CGI
+    pose_stand = next(o for o in prompt_builder.FIELD_OPTIONS["pose"] if "standing" in o.lower())
+    action_walk = next(o for o in prompt_builder.FIELD_OPTIONS["action"] if "walking" in o.lower())
+    cgi_style = next(
+        o
+        for o in prompt_builder.FIELD_OPTIONS["style"]
+        if any(m in o.lower() for m in ("unreal engine", "3d render", "cgi", "anime"))
+    )
+    [w for w in at.selectbox if w.key == "t2i_field_art_style"][0].set_value(
+        "Realistic (Photorealistic)"
+    ).run(timeout=15)
+    [w for w in at.selectbox if w.key == "t2i_field_pose"][0].set_value(pose_stand).run(timeout=15)
+    [w for w in at.selectbox if w.key == "t2i_field_action"][0].set_value(action_walk).run(timeout=15)
+    [w for w in at.selectbox if w.key == "t2i_field_style"][0].set_value(cgi_style).run(timeout=15)
+
+    assert len(at.warning) >= 2
+    fix_all_btn = [b for b in at.button if b.key == "t2i_fix_all_conflicts"][0]
+    fix_all_btn.click().run(timeout=15)
+    assert not at.exception
+    assert not [b for b in at.button if (b.key or "").startswith("t2i_fix_")]
+    assert at.session_state["t2i_field_pose"] is None
+    assert at.session_state["t2i_field_action"] == action_walk
+
+    # Video conflict single-click fix: stylized video + live-action camera
+    at.segmented_control[0].set_value("Text-to-Video").run(timeout=15)
+    live_cam = next(
+        o for o in prompt_builder.VIDEO_FIELD_OPTIONS["video_camera"] if "kodak" in o.lower()
+    )
+    [w for w in at.selectbox if w.key == "t2v_field_video_style"][0].set_value(
+        "Japanese 2D Anime"
+    ).run(timeout=15)
+    [w for w in at.selectbox if w.key == "t2v_field_video_camera"][0].set_value(live_cam).run(
+        timeout=15
+    )
+    v_fix_btns = [b for b in at.button if (b.key or "").startswith("t2v_fix_")]
+    assert len(v_fix_btns) >= 2
+    v_fix_btns[0].click().run(timeout=15)
+    assert not at.exception
+    assert not [b for b in at.button if (b.key or "").startswith("t2v_fix_")]
+    assert at.session_state["t2v_field_video_camera"] is None

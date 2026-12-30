@@ -613,3 +613,56 @@ def test_priority_negatives_i2i_priority_and_persistence(tmp_path: Path) -> None
     assert loaded["t2i_priority_level"] == "max"
     assert loaded["t2v_priority_fields"] == ["camera_movement", "video_lighting"]
     assert loaded["t2v_priority_level"] == "normal"
+
+
+def test_detailed_prompt_conflict_resolvers_image_and_video() -> None:
+    fields = {
+        "art_style": "Realistic (Photorealistic)",
+        "pose": "full-body candid walking shot",
+        "action": "sitting cross-legged on a sofa",
+        "background": "bamboo forest at midnight",
+        "lighting": "bright noon direct sunlight",
+        "style": "Unreal Engine 5 8K cinematic render",
+    }
+    conflicts = prompt_builder.detect_prompt_conflicts_detailed(fields, "3d render, red lantern")
+    assert len(conflicts) == 3
+
+    # Applying the primary recommended fix for every conflict eliminates all 3 conflicts
+    cur_fields = dict(fields)
+    cur_extra = "3d render, red lantern"
+    for c in conflicts:
+        cur_fields, cur_extra = prompt_builder.apply_conflict_fix_to_values(
+            cur_fields, cur_extra, c["fixes"][0]
+        )
+    assert prompt_builder.detect_prompt_conflicts_detailed(cur_fields, cur_extra) == []
+    assert cur_fields["pose"] == ""
+    assert "3d render" not in cur_extra.lower()
+    assert "red lantern" in cur_extra.lower()
+    assert cur_fields["lighting"] in prompt_builder.FIELD_OPTIONS["lighting"]
+    assert cur_fields["style"] in prompt_builder.FIELD_OPTIONS["style"]
+
+    # Video conflicts resolve cleanly too
+    v_fields = {
+        "video_style": "Japanese 2D Anime",
+        "video_subject": "cute young Korean woman",
+        "camera_movement": "locked-off tripod shot keeping composition steady",
+        "video_camera": "Kodak Vision3 500T 35mm motion picture film look",
+    }
+    v_extra = "sweeping drone pan across the valley, golden leaves"
+    v_conflicts = prompt_builder.detect_video_prompt_conflicts_detailed(
+        v_fields, v_extra, is_i2v=True
+    )
+    assert len(v_conflicts) == 3
+    cur_v = dict(v_fields)
+    cur_v_extra = v_extra
+    for c in v_conflicts:
+        cur_v, cur_v_extra = prompt_builder.apply_conflict_fix_to_values(
+            cur_v, cur_v_extra, c["fixes"][0]
+        )
+    assert (
+        prompt_builder.detect_video_prompt_conflicts_detailed(cur_v, cur_v_extra, is_i2v=True)
+        == []
+    )
+    assert cur_v["video_subject"] == ""
+    assert cur_v["video_camera"] == ""
+    assert cur_v["camera_movement"] in prompt_builder.VIDEO_FIELD_OPTIONS["camera_movement"]
