@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import local_image_gen
 import local_video_gen
+import prompt_builder
 
 APP_PATH = Path(__file__).resolve().parent.parent / "app.py"
 
@@ -579,3 +580,165 @@ def test_video_gallery_page_gallery_tabs_and_completed_video_controls(
         # Gallery page renders Generated Images & Generated Videos tabs cleanly
         at.segmented_control[0].set_value("Gallery").run(timeout=15)
         assert not at.exception
+
+
+def test_t2i_high_priority_picker_dreamshaper_zimage_and_persistence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved_path = tmp_path / "prio_t2i_prompts.json"
+    monkeypatch.setenv("STUDIO_SAVED_PROMPTS_PATH", str(saved_path))
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(140, 120, 200)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    fake_result = local_image_gen.LocalImageResult(
+        path=tmp_path / "prio_out.png",
+        image_bytes=png_bytes,
+        seed=42,
+        width=512,
+        height=512,
+        steps=9,
+        model_key="z-image-turbo-4bit",
+        quantize=4,
+        elapsed_seconds=1.0,
+        images=[(tmp_path / "prio_out.png", png_bytes)],
+    )
+    fake_done_status = pytypes.SimpleNamespace(
+        status="completed",
+        progress=pytypes.SimpleNamespace(
+            downloaded_bytes=100,
+            total_bytes=100,
+            percent=100.0,
+            speed_mb_s=0.0,
+            eta_seconds=0.0,
+            files_done=1,
+            files_total=1,
+            status="Complete",
+        ),
+        error=None,
+    )
+
+    with (
+        patch.object(local_image_gen.download_manager, "get_status", return_value=fake_done_status),
+        patch("local_image_gen.generate_image", return_value=fake_result) as mock_gen,
+    ):
+        at = AppTest.from_file(APP_PATH)
+        at.run(timeout=15)
+        assert not at.exception
+
+        clothes_opt = prompt_builder.FIELD_OPTIONS["clothes"][0]
+        bg_opt = prompt_builder.FIELD_OPTIONS["background"][0]
+        [w for w in at.selectbox if w.key == "t2i_field_subject"][0].set_value("young woman").run(timeout=15)
+        [w for w in at.selectbox if w.key == "t2i_field_clothes"][0].set_value(clothes_opt).run(timeout=15)
+        [w for w in at.selectbox if w.key == "t2i_field_background"][0].set_value(bg_opt).run(timeout=15)
+
+        [w for w in at.multiselect if w.key == "t2i_priority_fields"][0].select("clothes").select("background").run(timeout=15)
+        [w for w in at.selectbox if w.key == "t2i_priority_level"][0].set_value("max").run(timeout=15)
+        [b for b in at.button if b.key == "t2i_generate_btn"][0].click().run(timeout=15)
+        assert not at.exception
+        mock_gen.assert_called_once()
+        z_prompt = mock_gen.call_args.kwargs["prompt"]
+        assert "Most importantly:" in z_prompt
+        assert "Must clearly show:" in z_prompt
+
+        # Switch sidebar model to DreamShaper 8 -> weighted (clause:1.45) + auto priority negatives
+        [w for w in at.sidebar.selectbox if w.key == "sidebar_model_key"][0].set_value("dreamshaper-8").run(timeout=15)
+        assert not at.exception
+        [b for b in at.button if b.key == "t2i_generate_btn"][0].click().run(timeout=15)
+        assert not at.exception
+        ds_prompt = mock_gen.call_args.kwargs["prompt"]
+        ds_neg = mock_gen.call_args.kwargs["negative_prompt"]
+        assert ":1.45)" in ds_prompt
+        assert "wrong outfit" in ds_neg
+        assert "wrong location" in ds_neg
+
+    # Reopen app: High Priority selections & strength persist from saved_prompts.json
+    reopened = AppTest.from_file(APP_PATH)
+    reopened.run(timeout=15)
+    assert not reopened.exception
+    assert [w for w in reopened.multiselect if w.key == "t2i_priority_fields"][0].value == [
+        "clothes",
+        "background",
+    ]
+    assert [w for w in reopened.selectbox if w.key == "t2i_priority_level"][0].value == "max"
+
+
+def test_t2v_and_i2i_high_priority_pickers_and_persistence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved_path = tmp_path / "prio_t2v_prompts.json"
+    monkeypatch.setenv("STUDIO_SAVED_PROMPTS_PATH", str(saved_path))
+
+    fake_done_status = pytypes.SimpleNamespace(
+        status="completed",
+        progress=pytypes.SimpleNamespace(
+            downloaded_bytes=100,
+            total_bytes=100,
+            percent=100.0,
+            speed_mb_s=0.0,
+            eta_seconds=0.0,
+            files_done=1,
+            files_total=1,
+            status="Complete",
+        ),
+        error=None,
+    )
+    idle_video_status = local_video_gen.VideoJobStatus(
+        status="idle",
+        model_key="wan2.2-ti2v-5b-q8",
+    )
+
+    with (
+        patch.object(local_video_gen.video_download_manager, "get_status", return_value=fake_done_status),
+        patch.object(local_video_gen.video_job_manager, "get_status", return_value=idle_video_status),
+        patch.object(local_video_gen.video_job_manager, "start", return_value=idle_video_status) as mock_vstart,
+    ):
+        at = AppTest.from_file(APP_PATH)
+        at.run(timeout=15)
+        at.segmented_control[0].set_value("Text-to-Video").run(timeout=15)
+        assert not at.exception
+
+        [w for w in at.selectbox if w.key == "t2v_field_video_subject"][0].set_value(
+            "cute young Korean woman in a cream linen blazer"
+        ).run(timeout=15)
+        [w for w in at.selectbox if w.key == "t2v_field_camera_movement"][0].set_value(
+            "smooth slow dolly-in toward subject"
+        ).run(timeout=15)
+        [w for w in at.selectbox if w.key == "t2v_field_video_lighting"][0].set_value(
+            "warm golden hour sunlight casting soft halo rim glow"
+        ).run(timeout=15)
+        [w for w in at.multiselect if w.key == "t2v_priority_fields"][0].select("video_lighting").select(
+            "camera_movement"
+        ).run(timeout=15)
+        [w for w in at.selectbox if w.key == "t2v_priority_level"][0].set_value("strong").run(timeout=15)
+        [b for b in at.button if b.key == "t2v_generate_btn"][0].click().run(timeout=15)
+        assert not at.exception
+        mock_vstart.assert_called_once()
+        v_prompt = mock_vstart.call_args.kwargs["prompt"]
+        v_neg = mock_vstart.call_args.kwargs["negative_prompt"]
+        assert "Lighting: warm golden hour sunlight" in v_prompt
+        assert "Accurately render the exact specified lighting mood and camera movement." in v_prompt
+        assert "static camera" in v_neg
+        assert "flickering light" in v_neg
+
+        # Image-to-Image High Priority Focus controls load and update cleanly
+        at.segmented_control[0].set_value("Image-to-Image").run(timeout=15)
+        assert not at.exception
+        [w for w in at.text_area if w.key == "i2i_prompt"][0].input("oil painting remix").run(timeout=15)
+        [w for w in at.multiselect if w.key == "i2i_priority_fields"][0].select("preserve_face").select(
+            "strong_remix"
+        ).run(timeout=15)
+        assert not at.exception
+
+    reopened = AppTest.from_file(APP_PATH)
+    reopened.run(timeout=15)
+    reopened.segmented_control[0].set_value("Text-to-Video").run(timeout=15)
+    assert not reopened.exception
+    assert [w for w in reopened.multiselect if w.key == "t2v_priority_fields"][0].value == [
+        "video_lighting",
+        "camera_movement",
+    ]
+    assert [w for w in reopened.selectbox if w.key == "t2v_priority_level"][0].value == "strong"

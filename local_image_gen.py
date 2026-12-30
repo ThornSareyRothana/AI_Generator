@@ -31,6 +31,9 @@ from prompt_builder import (
     FACE_VARIETY_MODES,
     apply_face_diversity_to_prompt,
     derive_face_seed,
+    has_prompt_weights,
+    parse_prompt_weights,
+    strip_prompt_weights,
 )
 
 # Ensure MPS fallback and disable artificial memory ceiling throttling on Unified Memory
@@ -1108,6 +1111,19 @@ def _encode_sd15_long_prompt(
     pad_id = pad_raw if isinstance(pad_raw, int) else eos_id
     chunk_size = max_len - 2
 
+    if has_prompt_weights(prompt) or has_prompt_weights(negative_prompt or ""):
+        return _encode_sd15_weighted_prompt(
+            tokenizer,
+            text_encoder,
+            prompt,
+            negative_prompt,
+            device,
+            max_len=max_len,
+            bos_id=bos_id,
+            eos_id=eos_id,
+            pad_id=pad_id,
+        )
+
     pos_out = tokenizer(prompt, add_special_tokens=False, truncation=False)
     neg_out = tokenizer(
         negative_prompt or "",
@@ -1150,6 +1166,101 @@ def _encode_sd15_long_prompt(
     with torch.inference_mode():
         prompt_embeds = _encode_chunks(pos_chunks)
         negative_prompt_embeds = _encode_chunks(neg_chunks)
+    return prompt_embeds, negative_prompt_embeds
+
+
+def _tokenize_weighted_segments(
+    tokenizer: Any,
+    text: str,
+) -> tuple[list[int], list[float]] | None:
+    """Tokenizes A1111-style weighted prompt segments into parallel token/weight lists."""
+    token_ids: list[int] = []
+    weights: list[float] = []
+    for seg_text, seg_weight in parse_prompt_weights(text or ""):
+        if not seg_text.strip():
+            continue
+        seg_out = tokenizer(seg_text, add_special_tokens=False, truncation=False)
+        seg_ids = (
+            seg_out.get("input_ids")
+            if hasattr(seg_out, "get")
+            else getattr(seg_out, "input_ids", None)
+        )
+        if not isinstance(seg_ids, list):
+            return None
+        token_ids.extend(int(t) for t in seg_ids)
+        weights.extend([float(seg_weight)] * len(seg_ids))
+    return token_ids, weights
+
+
+def _encode_sd15_weighted_prompt(
+    tokenizer: Any,
+    text_encoder: Any,
+    prompt: str,
+    negative_prompt: str | None,
+    device: str,
+    *,
+    max_len: int,
+    bos_id: int,
+    eos_id: int,
+    pad_id: int,
+) -> tuple[Any, Any] | None:
+    """Encodes `(text:1.3)` attention-weighted prompts for SD 1.5 CLIP (any length).
+
+    Each token's hidden state is scaled by its weight, then the whole chunk is rescaled
+    back to its original mean so emphasis shifts attention without blowing out the image.
+    """
+    pos = _tokenize_weighted_segments(tokenizer, prompt)
+    neg = _tokenize_weighted_segments(tokenizer, negative_prompt or "")
+    if pos is None or neg is None:
+        return None
+
+    import torch
+
+    chunk_size = max_len - 2
+
+    def _slice(ids: list[int], ws: list[float]) -> list[tuple[list[int], list[float]]]:
+        if not ids:
+            return [([], [])]
+        return [
+            (ids[i : i + chunk_size], ws[i : i + chunk_size])
+            for i in range(0, len(ids), chunk_size)
+        ]
+
+    pos_chunks = _slice(*pos)
+    neg_chunks = _slice(*neg)
+    num_chunks = max(len(pos_chunks), len(neg_chunks))
+    while len(pos_chunks) < num_chunks:
+        pos_chunks.append(([], []))
+    while len(neg_chunks) < num_chunks:
+        neg_chunks.append(([], []))
+
+    def _encode(chunks: list[tuple[list[int], list[float]]]) -> Any:
+        embeds: list[Any] = []
+        for ids, ws in chunks:
+            padded = [bos_id, *ids, eos_id]
+            clamped_ws = [max(0.0, min(2.5, float(w))) for w in ws]
+            padded_w = [1.0, *clamped_ws, 1.0]
+            if len(padded) < max_len:
+                fill = max_len - len(padded)
+                padded.extend([pad_id] * fill)
+                padded_w.extend([1.0] * fill)
+            ids_t = torch.tensor([padded], dtype=torch.long, device=device)
+            hidden = text_encoder(ids_t)[0]
+            if any(abs(w - 1.0) > 1e-6 for w in padded_w):
+                w_t = torch.tensor(padded_w, dtype=hidden.dtype, device=hidden.device)
+                # Preserve RMS energy (always >= 0) instead of signed mean so zero-mean
+                # CLIP LayerNorm embeddings can never invert sign or explode.
+                orig_rms = hidden.float().pow(2).mean().sqrt()
+                hidden = hidden * w_t.reshape(1, -1, 1)
+                new_rms = hidden.float().pow(2).mean().sqrt()
+                if new_rms > 1e-8:
+                    hidden = hidden * (orig_rms / new_rms).to(hidden.dtype)
+            embeds.append(hidden)
+        return torch.cat(embeds, dim=1)
+
+    with torch.inference_mode():
+        prompt_embeds = _encode(pos_chunks)
+        negative_prompt_embeds = _encode(neg_chunks)
     return prompt_embeds, negative_prompt_embeds
 
 
@@ -1450,6 +1561,12 @@ def generate_image(
         else:
             item_prompt = prompt_text
         item_prompts.append(item_prompt)
+
+    # T5/LLM encoders (Z-Image, FLUX) can't parse `(text:1.3)` weights: keep text, drop syntax
+    if spec["backend"] != "diffusers":
+        item_prompts = [
+            strip_prompt_weights(p) if has_prompt_weights(p) else p for p in item_prompts
+        ]
 
     start_time = time.perf_counter()
     output_dir.mkdir(parents=True, exist_ok=True)

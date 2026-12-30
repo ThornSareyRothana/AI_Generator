@@ -700,3 +700,13 @@ def test_video_worker_uses_continuation_prompt_for_clip_2_plus(tmp_path: Path) -
     assert len(calls) == 2
     assert calls[0]["prompt"] == "Clip 1 initial prompt"
     assert "exact same person" in str(calls[1]["prompt"])
+
+
+def test_enhance_video_prompts_strips_clip_weight_syntax() -> None:
+    pos, neg = local_video_gen.enhance_video_prompts(
+        "A young woman in (red silk dress:1.3), (golden hour:1.2)",
+        negative_prompt="(blurry face:1.4), jitter",
+        realism_boost=False,
+    )
+    assert pos == "A young woman in red silk dress, golden hour"
+    assert neg == "blurry face, jitter"

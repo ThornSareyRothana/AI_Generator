@@ -44,22 +44,35 @@ from local_video_gen import (
 from prompt_builder import (
     BODY_TYPE_OPTIONS,
     BUILDER_FIELDS,
+    DEFAULT_PRIORITY_LEVEL,
     FACE_VARIETY_MODES,
     FIELD_OPTIONS,
+    I2I_PRIORITY_OPTIONS,
+    IMAGE_PRIORITY_OPTIONS,
+    PRIORITY_EXTRA_KEY,
+    PRIORITY_LEVELS,
     VIDEO_BUILDER_FIELDS,
     VIDEO_FIELD_OPTIONS,
+    VIDEO_PRIORITY_OPTIONS,
     apply_body_type_to_prompt,
+    apply_i2i_priority_to_prompt,
     build_accurate_prompt,
     build_accurate_video_prompt,
+    build_body_type_negative_prompt,
     build_combined_prompt,
     build_combined_video_prompt,
+    build_i2i_priority_negative_prompt,
+    build_priority_negative_prompt,
     detect_prompt_conflicts,
     detect_video_prompt_conflicts,
     estimate_prompt_tokens,
+    has_prompt_weights,
     load_saved_prompts,
+    merge_negative_prompts,
     pick_random_preset,
     pick_random_video_preset,
     save_saved_prompts,
+    strip_prompt_weights,
 )
 
 st.set_page_config(
@@ -242,6 +255,18 @@ def _init_session_state() -> None:
         "t2v_face_variety": "auto",
         "t2v_locked_face_seed": 104729,
         "t2v_body_type": "auto",
+        "_priority_memory": {
+            "t2i_priority_fields": list(persisted.get("t2i_priority_fields") or []),
+            "t2i_priority_level": str(
+                persisted.get("t2i_priority_level") or DEFAULT_PRIORITY_LEVEL
+            ),
+            "t2v_priority_fields": list(persisted.get("t2v_priority_fields") or []),
+            "t2v_priority_level": str(
+                persisted.get("t2v_priority_level") or DEFAULT_PRIORITY_LEVEL
+            ),
+            "i2i_priority_fields": [],
+            "i2i_priority_level": DEFAULT_PRIORITY_LEVEL,
+        },
     }
     for key, _title, _ph in BUILDER_FIELDS:
         defaults[f"t2i_field_{key}"] = saved_fields.get(key) or None
@@ -1176,6 +1201,66 @@ def _render_structured_builder(
     return values
 
 
+def _render_priority_control(
+    prefix: str,
+    options: dict[str, str],
+    values: dict[str, str],
+    extra_text: str,
+    *,
+    enabled: bool = True,
+    excluded_keys: tuple[str, ...] = (),
+) -> tuple[list[str], str]:
+    """High Priority picker: sections the model must follow exactly + strength level."""
+    memory = st.session_state.setdefault("_priority_memory", {})
+    sel_key = f"{prefix}_priority_fields"
+    lvl_key = f"{prefix}_priority_level"
+    if sel_key not in st.session_state:
+        st.session_state[sel_key] = [k for k in memory.get(sel_key, []) if k in options]
+    if lvl_key not in st.session_state or st.session_state[lvl_key] not in PRIORITY_LEVELS:
+        st.session_state[lvl_key] = memory.get(lvl_key, DEFAULT_PRIORITY_LEVEL)
+
+    sel_col, lvl_col = st.columns([2.3, 1.2])
+    with sel_col:
+        selected = st.multiselect(
+            "High Priority (must follow exactly)",
+            options=list(options.keys()),
+            format_func=lambda k: options.get(k, k),
+            placeholder="Pick sections the model must nail (Clothes, Background, Camera...)",
+            help=(
+                "Selected sections are moved right after the subject, get stronger prompt weight "
+                "(real (text:1.3) CLIP attention on DreamShaper 8, emphasis sentences on "
+                "Z-Image / FLUX / Wan 2.2), and add matching auto negative terms where supported."
+            ),
+            key=sel_key,
+            disabled=not enabled,
+        )
+    with lvl_col:
+        level = st.selectbox(
+            "Priority Strength",
+            options=list(PRIORITY_LEVELS.keys()),
+            format_func=lambda k: PRIORITY_LEVELS[k]["label"].split(" (")[0],
+            help="; ".join(v["label"] for v in PRIORITY_LEVELS.values()),
+            key=lvl_key,
+            disabled=not enabled,
+        )
+    memory[sel_key] = list(selected)
+    memory[lvl_key] = level
+
+    if not enabled:
+        st.caption("High Priority needs Smart Prompt Accuracy enabled.")
+        return [], level
+
+    filled = {**values, PRIORITY_EXTRA_KEY: extra_text or ""}
+    ignored = [
+        options[k]
+        for k in selected
+        if k in excluded_keys or not str(filled.get(k) or "").strip()
+    ]
+    if ignored:
+        st.caption(f"Ignored (empty or not used here): {', '.join(ignored)}")
+    return list(selected), level
+
+
 def _render_prompt_builder() -> dict[str, str]:
     return _render_structured_builder(
         heading="Prompt Builder",
@@ -1242,19 +1327,46 @@ def _render_t2i_page(
             st.session_state["_persisted_prompts"]["t2i_fields"] = dict(builder_values)
             st.session_state["_persisted_prompts"]["t2i_prompt"] = extra_prompt
             _render_style_chips("t2i", "t2i_prompt")
+            priority_fields, priority_level = _render_priority_control(
+                "t2i",
+                IMAGE_PRIORITY_OPTIONS,
+                builder_values,
+                extra_prompt,
+                enabled=bool(accurate_mode),
+            )
 
             final_prompt = (
-                build_accurate_prompt(builder_values, extra_prompt, model_key=model_key)
+                build_accurate_prompt(
+                    builder_values,
+                    extra_prompt,
+                    model_key=model_key,
+                    priority_fields=priority_fields,
+                    priority_level=priority_level,
+                )
                 if accurate_mode
                 else build_combined_prompt(builder_values, extra_prompt)
             )
-            for conflict_msg in detect_prompt_conflicts(builder_values, extra_prompt):
+            if priority_fields and neg_prompt is not None:
+                prio_neg = build_priority_negative_prompt(builder_values, priority_fields)
+                if prio_neg:
+                    neg_prompt = merge_negative_prompts(neg_prompt, prio_neg)
+                    st.caption(f"Auto priority negatives added: {prio_neg}")
+            elif priority_fields:
+                st.caption(
+                    "This model has no negative prompt — High Priority uses front-loading "
+                    "and reinforcement sentences instead."
+                )
+            for conflict_msg in detect_prompt_conflicts(
+                builder_values, extra_prompt, priority_fields=priority_fields
+            ):
                 st.warning(conflict_msg)
         else:
             builder_values = dict(
                 st.session_state["_persisted_prompts"].get("t2i_fields") or {}
             )
             accurate_mode = False
+            priority_fields = []
+            priority_level = DEFAULT_PRIORITY_LEVEL
             extra_prompt = st.text_area(
                 "Direct Custom Prompt (100% literal — Prompt Builder dropdowns ignored)",
                 placeholder="Write your exact prompt here — nothing from Prompt Builder dropdowns will be prepended...",
@@ -1264,6 +1376,11 @@ def _render_t2i_page(
             st.caption(
                 "100% literal prompt mode — saved Prompt Builder dropdowns are preserved and ignored here."
             )
+            if model_key == "dreamshaper-8":
+                st.caption(
+                    "Tip: DreamShaper 8 supports real prompt weighting — wrap words like "
+                    "`(red dress:1.3)` to emphasize or `(hat:0.8)` to soften."
+                )
             st.session_state["_persisted_prompts"]["t2i_prompt"] = extra_prompt
             _render_style_chips("t2i", "t2i_prompt")
             final_prompt = (extra_prompt or "").strip()
@@ -1272,6 +1389,10 @@ def _render_t2i_page(
             final_prompt = apply_body_type_to_prompt(
                 final_prompt, body_type=body_type, model_key=model_key
             )
+            if neg_prompt is not None:
+                body_neg = build_body_type_negative_prompt(body_type)
+                if body_neg:
+                    neg_prompt = merge_negative_prompts(neg_prompt, body_neg)
 
         if final_prompt:
             escaped_prompt = html.escape(final_prompt)
@@ -1279,19 +1400,27 @@ def _render_t2i_page(
                 f'<div class="prompt-preview"><span class="prompt-preview-label">PROMPT</span>{escaped_prompt}</div>',
                 unsafe_allow_html=True,
             )
-            tok_est = estimate_prompt_tokens(final_prompt)
+            tok_est = estimate_prompt_tokens(strip_prompt_weights(final_prompt))
             if model_key == "dreamshaper-8":
                 mode_note = (
                     "Long-prompt CLIP chunking active (>75 tokens preserved)"
                     if tok_est > 75
                     else "Fits inside single 77-token CLIP window"
                 )
+                if has_prompt_weights(final_prompt):
+                    mode_note += " · Weighted CLIP attention active"
             elif prompt_mode == "Direct Custom Prompt":
                 mode_note = "Direct literal prompt"
             elif accurate_mode:
                 mode_note = "Natural LLM sentence mode (front-loaded subject & details)"
             else:
                 mode_note = "Classic comma-tag mode"
+            if prompt_mode == "Prompt Builder" and accurate_mode and priority_fields:
+                prio_names = ", ".join(
+                    IMAGE_PRIORITY_OPTIONS.get(k, k) for k in priority_fields
+                )
+                lvl_short = PRIORITY_LEVELS[priority_level]["label"].split(" (")[0]
+                mode_note += f" · High Priority: {prio_names} ({lvl_short})"
             st.caption(f"~{tok_est} tokens · {mode_note}")
 
         generate_btn = st.button(
@@ -1308,10 +1437,14 @@ def _render_t2i_page(
         if not final_prompt:
             st.error("Please fill in at least one Prompt Builder field or enter a custom prompt.")
         else:
-            st.session_state["_persisted_prompts"] = save_saved_prompts(
-                t2i_fields=builder_values,
-                t2i_prompt=extra_prompt,
-            )
+            save_kwargs: dict[str, object] = {
+                "t2i_fields": builder_values,
+                "t2i_prompt": extra_prompt,
+            }
+            if prompt_mode == "Prompt Builder":
+                save_kwargs["t2i_priority_fields"] = priority_fields
+                save_kwargs["t2i_priority_level"] = priority_level
+            st.session_state["_persisted_prompts"] = save_saved_prompts(**save_kwargs)
             if _ensure_ready_or_start_download(model_key):
                 active_art_style = (
                     builder_values.get("art_style", "")
@@ -1447,6 +1580,64 @@ def _render_i2i_page(
         )
         st.session_state["_persisted_prompts"]["i2i_prompt"] = prompt
         _render_style_chips("i2i", "i2i_prompt")
+        if model_key == "dreamshaper-8":
+            st.caption(
+                "Tip: DreamShaper 8 supports real prompt weighting — wrap words like "
+                "`(watercolor:1.3)` to emphasize or `(dark shadows:0.8)` to soften."
+            )
+
+        i2i_memory = st.session_state.setdefault("_priority_memory", {})
+        if "i2i_priority_fields" not in st.session_state:
+            st.session_state["i2i_priority_fields"] = [
+                k
+                for k in i2i_memory.get("i2i_priority_fields", [])
+                if k in I2I_PRIORITY_OPTIONS
+            ]
+        if (
+            "i2i_priority_level" not in st.session_state
+            or st.session_state["i2i_priority_level"] not in PRIORITY_LEVELS
+        ):
+            st.session_state["i2i_priority_level"] = i2i_memory.get(
+                "i2i_priority_level", DEFAULT_PRIORITY_LEVEL
+            )
+
+        i2i_p_col, i2i_l_col = st.columns([2.3, 1.2])
+        with i2i_p_col:
+            i2i_priority_fields = st.multiselect(
+                "High Priority Focus (must keep or emphasize)",
+                options=list(I2I_PRIORITY_OPTIONS.keys()),
+                format_func=lambda k: I2I_PRIORITY_OPTIONS.get(k, k),
+                placeholder="Optional: lock face, pose, outfit, background, or boost remix prompt...",
+                key="i2i_priority_fields",
+            )
+        with i2i_l_col:
+            i2i_priority_level = st.selectbox(
+                "Priority Strength",
+                options=list(PRIORITY_LEVELS.keys()),
+                format_func=lambda k: PRIORITY_LEVELS[k]["label"].split(" (")[0],
+                key="i2i_priority_level",
+            )
+        i2i_memory["i2i_priority_fields"] = list(i2i_priority_fields)
+        i2i_memory["i2i_priority_level"] = i2i_priority_level
+
+        final_i2i_prompt = apply_i2i_priority_to_prompt(
+            prompt,
+            i2i_priority_fields,
+            priority_level=i2i_priority_level,
+            model_key=model_key,
+        )
+        if i2i_priority_fields:
+            if neg_prompt is not None:
+                i2i_prio_neg = build_i2i_priority_negative_prompt(i2i_priority_fields)
+                if i2i_prio_neg:
+                    neg_prompt = merge_negative_prompts(neg_prompt, i2i_prio_neg)
+                    st.caption(f"Auto priority negatives added: {i2i_prio_neg}")
+            if final_i2i_prompt:
+                escaped_i2i = html.escape(final_i2i_prompt)
+                st.markdown(
+                    f'<div class="prompt-preview"><span class="prompt-preview-label">REMIX PROMPT</span>{escaped_i2i}</div>',
+                    unsafe_allow_html=True,
+                )
 
         remix_btn = st.button(
             "Remix Image",
@@ -1461,7 +1652,7 @@ def _render_i2i_page(
     if remix_btn:
         if source_bytes is None:
             st.error("Please select or upload a source image.")
-        elif not prompt.strip():
+        elif not final_i2i_prompt.strip():
             st.error("Please enter a remix prompt.")
         else:
             st.session_state["_persisted_prompts"] = save_saved_prompts(
@@ -1470,7 +1661,7 @@ def _render_i2i_page(
             if _ensure_ready_or_start_download(model_key):
                 result, err = _run_generation_with_progress(
                     lambda cb, img_cb: generate_image(
-                        prompt=prompt,
+                        prompt=final_i2i_prompt,
                         model_key=model_key,
                         quantize=quantize,
                         width=eff_width,
@@ -1888,13 +2079,36 @@ def _render_t2v_page() -> None:
                         args=("t2v_prompt", suffix),
                     )
 
+            v_priority_fields, v_priority_level = _render_priority_control(
+                "t2v",
+                VIDEO_PRIORITY_OPTIONS,
+                video_builder_values,
+                video_prompt,
+                enabled=bool(video_accurate_mode),
+                excluded_keys=("video_subject",) if use_ref else (),
+            )
+
             final_video_prompt = (
                 build_accurate_video_prompt(
-                    video_builder_values, video_prompt, is_i2v=bool(use_ref)
+                    video_builder_values,
+                    video_prompt,
+                    is_i2v=bool(use_ref),
+                    priority_fields=v_priority_fields,
+                    priority_level=v_priority_level,
                 )
                 if video_accurate_mode
                 else build_combined_video_prompt(video_builder_values, video_prompt)
             )
+            if v_priority_fields:
+                v_prio_neg = build_priority_negative_prompt(
+                    video_builder_values,
+                    v_priority_fields,
+                    mode="video",
+                    is_i2v=bool(use_ref),
+                )
+                if v_prio_neg:
+                    neg_prompt = merge_negative_prompts(neg_prompt, v_prio_neg)
+                    st.caption(f"Auto priority negatives added: {v_prio_neg}")
             for v_conflict in detect_video_prompt_conflicts(
                 video_builder_values, video_prompt, is_i2v=bool(use_ref)
             ):
@@ -1904,6 +2118,8 @@ def _render_t2v_page() -> None:
                 st.session_state["_persisted_prompts"].get("t2v_fields") or {}
             )
             video_accurate_mode = False
+            v_priority_fields = []
+            v_priority_level = DEFAULT_PRIORITY_LEVEL
             video_prompt = st.text_area(
                 "Direct Custom Video Prompt (100% literal — Video Prompt Builder dropdowns ignored)",
                 placeholder="Describe your exact video scene, subject, motion, camera, and lighting...",
@@ -1934,6 +2150,9 @@ def _render_t2v_page() -> None:
                 body_type=v_body_type,
                 model_key=video_model_key,
             )
+            v_body_neg = build_body_type_negative_prompt(v_body_type)
+            if v_body_neg:
+                neg_prompt = merge_negative_prompts(neg_prompt, v_body_neg)
 
         if final_video_prompt:
             escaped_v_prompt = html.escape(final_video_prompt)
@@ -1941,13 +2160,19 @@ def _render_t2v_page() -> None:
                 f'<div class="prompt-preview"><span class="prompt-preview-label">VIDEO PROMPT</span>{escaped_v_prompt}</div>',
                 unsafe_allow_html=True,
             )
-            v_tok = estimate_prompt_tokens(final_video_prompt)
+            v_tok = estimate_prompt_tokens(strip_prompt_weights(final_video_prompt))
             if v_prompt_mode == "Direct Custom Prompt":
                 v_mode_note = "Direct literal video prompt"
             elif video_accurate_mode:
                 v_mode_note = "Chronological Wan 2.2 sentence mode"
             else:
                 v_mode_note = "Classic comma-tag mode"
+            if v_prompt_mode == "Video Prompt Builder" and video_accurate_mode and v_priority_fields:
+                v_prio_names = ", ".join(
+                    VIDEO_PRIORITY_OPTIONS.get(k, k) for k in v_priority_fields
+                )
+                v_lvl_short = PRIORITY_LEVELS[v_priority_level]["label"].split(" (")[0]
+                v_mode_note += f" · High Priority: {v_prio_names} ({v_lvl_short})"
             st.caption(f"~{v_tok} tokens · {v_mode_note}")
 
         vj_now = video_job_manager.get_status()
@@ -1970,10 +2195,14 @@ def _render_t2v_page() -> None:
         elif use_ref and source_bytes is None:
             st.error("Please choose or upload a reference image, or uncheck Image-to-Video.")
         else:
-            st.session_state["_persisted_prompts"] = save_saved_prompts(
-                t2v_fields=video_builder_values,
-                t2v_prompt=video_prompt,
-            )
+            v_save_kwargs: dict[str, object] = {
+                "t2v_fields": video_builder_values,
+                "t2v_prompt": video_prompt,
+            }
+            if v_prompt_mode == "Video Prompt Builder":
+                v_save_kwargs["t2v_priority_fields"] = v_priority_fields
+                v_save_kwargs["t2v_priority_level"] = v_priority_level
+            st.session_state["_persisted_prompts"] = save_saved_prompts(**v_save_kwargs)
             dl_job = video_download_manager.get_status(video_model_key)
             if dl_job.status != "completed":
                 if dl_job.status != "downloading":

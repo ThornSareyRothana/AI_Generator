@@ -1128,6 +1128,40 @@ def build_unique_face_descriptor(
     return ", ".join(chosen)
 
 
+def _split_top_level_commas(text: str) -> list[str]:
+    """Splits text on commas outside unescaped parentheses/brackets."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    escaped = False
+    for ch in text:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch in "([":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            chunk = "".join(buf).strip()
+            if chunk:
+                parts.append(chunk)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def apply_face_diversity_to_prompt(
     prompt: str,
     *,
@@ -1165,7 +1199,7 @@ def apply_face_diversity_to_prompt(
         return clean
 
     if is_clip:
-        parts = [p.strip() for p in clean.split(",") if p.strip()]
+        parts = _split_top_level_commas(clean)
         if len(parts) <= 2:
             return f"{clean.rstrip(', ')}, {descriptor}"
         return ", ".join([*parts[:2], descriptor, *parts[2:]])
@@ -1221,7 +1255,10 @@ def apply_body_type_to_prompt(
     else:
         cleaned = _FULL_BODY_CONFLICT_RE.sub("", clean)
 
-    # Clean up extra whitespace or stray commas created by removing conflicting words
+    # Clean up extra whitespace, empty weight groups, or stray commas created by removing conflicting words
+    cleaned = re.sub(r"\(\s*,\s*", "(", cleaned)
+    cleaned = re.sub(r",\s*(:\s*-?\d+(?:\.\d+)?\s*\))", r"\1", cleaned)
+    cleaned = re.sub(r"\(\s*:\s*-?\d+(?:\.\d+)?\s*\)", "", cleaned)
     cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,")
     cleaned = re.sub(r"\s+([.,!?])", r"\1", cleaned)
@@ -1246,6 +1283,15 @@ def apply_body_type_to_prompt(
         "Half-body medium portrait shot framed from the waist up, "
         f"showing clear facial detail and upper-body outfit. {cleaned}"
     )
+
+
+def build_body_type_negative_prompt(body_type: str = "auto") -> str:
+    """Returns auto negative terms that prevent framing drift for Full Body / Half Body."""
+    if body_type == "full_body":
+        return "cropped feet, cropped legs, cut off limbs, close-up, headshot, waist-up, half-body"
+    if body_type == "half_body":
+        return "full body, distant full figure, head to toe, feet visible"
+    return ""
 
 
 def _format_clothes_clause(clothes: str) -> str:
@@ -1318,18 +1364,27 @@ def estimate_prompt_tokens(prompt: str) -> int:
 def detect_prompt_conflicts(
     fields: dict[str, str],
     extra_prompt: str = "",
+    *,
+    priority_fields: list[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
     """Detects contradictory Text-to-Image builder settings that hurt prompt accuracy."""
     clean = {k: (v or "").strip() for k, v in fields.items()}
+    prio_set = set(normalize_priority_fields(priority_fields, IMAGE_PRIORITY_OPTIONS))
     warnings: list[str] = []
 
     pose_grp = _detect_posture_group(clean.get("pose", ""))
     action_grp = _detect_posture_group(clean.get("action", ""))
     if pose_grp and action_grp and pose_grp != action_grp:
-        warnings.append(
-            f"Pose ({pose_grp}) conflicts with Action ({action_grp}) — "
-            "Smart Prompt Accuracy automatically prioritizes Action."
-        )
+        if "pose" in prio_set and "action" not in prio_set:
+            warnings.append(
+                f"Pose ({pose_grp}) conflicts with Action ({action_grp}) — "
+                "Smart Prompt Accuracy automatically prioritizes Pose (High Priority)."
+            )
+        else:
+            warnings.append(
+                f"Pose ({pose_grp}) conflicts with Action ({action_grp}) — "
+                "Smart Prompt Accuracy automatically prioritizes Action."
+            )
 
     art_style = clean.get("art_style", "")
     style_and_extra = f"{clean.get('style', '')} {extra_prompt or ''}".lower()
@@ -1417,12 +1472,19 @@ def build_accurate_prompt(
     extra_prompt: str = "",
     *,
     model_key: str = "z-image-turbo-4bit",
+    priority_fields: list[str] | tuple[str, ...] | None = None,
+    priority_level: str = "strong",
 ) -> str:
     """Builds a high-accuracy prompt tailored to LLM/T5 vs CLIP image models.
 
     Front-loads Subject, Action, and User Custom Details, resolves Pose-vs-Action
     posture conflicts in favor of Action, fixes broken prepositions, and deduplicates
     repeated clauses across fields.
+
+    High Priority sections (`priority_fields`) are moved directly after the subject.
+    For SD 1.5 CLIP (DreamShaper 8) they are wrapped in `(clause:weight)` attention
+    groups; for LLM/T5 models (Z-Image, FLUX) they become an early "Most importantly"
+    sentence plus optional closing reinforcement.
     """
     clean = {k: (v or "").strip().strip(",") for k, v in fields.items()}
     extra = (extra_prompt or "").strip().strip(",")
@@ -1437,12 +1499,18 @@ def build_accurate_prompt(
     else:
         subject_phrase = nation or subject
 
+    norm_prio = normalize_priority_fields(priority_fields, IMAGE_PRIORITY_OPTIONS)
+    prio_set = set(norm_prio)
+
     pose = clean.get("pose", "")
     action = clean.get("action", "")
     pose_grp = _detect_posture_group(pose)
     action_grp = _detect_posture_group(action)
     if pose_grp and action_grp and pose_grp != action_grp:
-        pose = ""
+        if "pose" in prio_set and "action" not in prio_set:
+            action = ""
+        else:
+            pose = ""
 
     seen: set[str] = set()
 
@@ -1462,6 +1530,81 @@ def build_accurate_prompt(
 
     clothes_clause = _format_clothes_clause(clean.get("clothes", ""))
     bg_clause = _format_background_clause(clean.get("background", ""))
+
+    level = get_priority_level(priority_level)
+    prio_weight = float(level["weight"])
+    clause_map: dict[str, str] = {
+        "art_style": lead_medium,
+        "nation": subject_phrase,
+        "subject": subject_phrase,
+        "face": clean.get("face", ""),
+        "appearance": clean.get("appearance", ""),
+        "clothes": clothes_clause,
+        "pose": pose,
+        "action": action,
+        "background": bg_clause,
+        "lighting": clean.get("lighting", ""),
+        "style": clean.get("style", ""),
+        PRIORITY_EXTRA_KEY: extra,
+    }
+    prio_slots: list[str] = []
+    for p_key in norm_prio:
+        slot = "subject" if p_key == "nation" else p_key
+        if clause_map.get(slot) and slot not in prio_slots:
+            prio_slots.append(slot)
+    must_have_clauses = [
+        f"set {clause_map[s]}" if s == "background" and not clause_map[s].lower().startswith("set ") else clause_map[s]
+        for s in prio_slots
+    ]
+    reinforce_keys = [
+        k
+        for k in norm_prio
+        if clause_map.get("subject" if k == "nation" else k)
+    ]
+
+    # Weighted, front-loaded comma structure for SD 1.5 CLIP when priorities are active
+    if model_key == "dreamshaper-8" and prio_slots:
+        default_order = [
+            "subject",
+            "action",
+            PRIORITY_EXTRA_KEY,
+            "art_style",
+            "face",
+            "appearance",
+            "clothes",
+            "pose",
+            "background",
+            "lighting",
+            "style",
+        ]
+        pieces: list[str] = []
+        subj_piece = _dedupe(subject_phrase)
+        if subj_piece:
+            pieces.append(
+                _wrap_weight(subj_piece, prio_weight)
+                if "subject" in prio_slots
+                else _escape_non_weight_parens(subj_piece)
+            )
+        for slot in prio_slots:
+            if slot == "subject":
+                continue
+            piece = _dedupe(clause_map[slot])
+            if piece:
+                pieces.append(_wrap_weight(piece, prio_weight))
+            if slot == "art_style" and style_details:
+                details_piece = _dedupe(style_details)
+                if details_piece:
+                    pieces.append(_escape_non_weight_parens(details_piece))
+        for slot in default_order:
+            if slot == "subject" or slot in prio_slots:
+                continue
+            piece = _dedupe(clause_map[slot])
+            if piece:
+                pieces.append(_escape_non_weight_parens(piece))
+        details_piece = _dedupe(style_details)
+        if details_piece:
+            pieces.append(_escape_non_weight_parens(details_piece))
+        return ", ".join(p for p in pieces if p)
 
     # Compact, front-loaded comma structure for SD 1.5 CLIP (DreamShaper 8)
     if model_key == "dreamshaper-8":
@@ -1499,6 +1642,45 @@ def build_accurate_prompt(
     if s1_parts:
         sentences.append(_capitalize_sentence(", ".join(s1_parts)))
 
+    # High Priority details go directly after the core subject sentence
+    has_lighting = bool(clean.get("lighting", ""))
+    existing_context_low = " ".join(
+        (clean.get("face", ""), clean.get("lighting", ""), clean.get("style", ""), extra)
+    ).lower()
+    filtered_finish_pieces: list[str] = []
+    for piece in (style_details or "").split(","):
+        sub = piece.strip()
+        if not sub:
+            continue
+        sub_low = sub.lower()
+        if has_lighting and "true-to-life lighting" in sub_low:
+            continue
+        if "skin texture" in sub_low and "skin texture" in existing_context_low:
+            continue
+        if "film grain" in sub_low and "film" in existing_context_low:
+            continue
+        filtered_finish_pieces.append(sub)
+    filtered_finish_raw = ", ".join(filtered_finish_pieces)
+
+    key_detail_clauses: list[str] = []
+    for slot in prio_slots:
+        if slot == "art_style":
+            art_extra = _dedupe(filtered_finish_raw)
+            if art_extra:
+                key_detail_clauses.append(art_extra)
+            continue
+        if slot in ("subject", "action", "pose"):
+            continue
+        piece = _dedupe(clause_map[slot])
+        if piece:
+            if slot == "background" and not piece.lower().startswith("set "):
+                piece = f"set {piece}"
+            key_detail_clauses.append(piece)
+    if key_detail_clauses:
+        sentences.append(
+            _capitalize_sentence(f"Most importantly: {', '.join(key_detail_clauses)}")
+        )
+
     extra_clean = _dedupe(extra)
     if extra_clean:
         sentences.append(_capitalize_sentence(extra_clean))
@@ -1518,25 +1700,7 @@ def build_accurate_prompt(
     bg_clean = _dedupe(bg_clause)
     lighting_clean = _dedupe(clean.get("lighting", ""))
     camera_clean = _dedupe(clean.get("style", ""))
-
-    # Suppress redundant generic finish buzzwords when concrete lighting/camera/skin cues exist
-    existing_context_low = " ".join(
-        (clean.get("face", ""), lighting_clean, camera_clean, extra_clean)
-    ).lower()
-    filtered_finish_pieces: list[str] = []
-    for piece in (style_details or "").split(","):
-        sub = piece.strip()
-        if not sub:
-            continue
-        sub_low = sub.lower()
-        if lighting_clean and "true-to-life lighting" in sub_low:
-            continue
-        if "skin texture" in sub_low and "skin texture" in existing_context_low:
-            continue
-        if "film grain" in sub_low and "film" in existing_context_low:
-            continue
-        filtered_finish_pieces.append(sub)
-    finish_clean = _dedupe(", ".join(filtered_finish_pieces))
+    finish_clean = _dedupe(filtered_finish_raw)
 
     scene_parts: list[str] = []
     if bg_clean:
@@ -1549,6 +1713,11 @@ def build_accurate_prompt(
 
     if not sentences:
         return ""
+    sentences.extend(
+        _priority_reinforcement_sentence(
+            reinforce_keys, _IMAGE_PRIORITY_NOUNS, must_have_clauses, level
+        )
+    )
     return ". ".join(sentences) + "."
 
 
@@ -2021,6 +2190,8 @@ def build_accurate_video_prompt(
     extra_prompt: str = "",
     *,
     is_i2v: bool = False,
+    priority_fields: list[str] | tuple[str, ...] | None = None,
+    priority_level: str = "strong",
 ) -> str:
     """Builds a chronological natural-language prompt tailored to Wan 2.2's UMT5-XXL encoder.
 
@@ -2028,6 +2199,8 @@ def build_accurate_video_prompt(
     - Suppresses stale `video_subject` in Image-to-Video mode so the uploaded reference face
       and outfit are never overwritten.
     - Deduplicates repeated lighting/style/motion phrases across fields.
+    - Moves High Priority sections (`priority_fields`) directly after the lead sentence and
+      appends closing reinforcement for Strong/Maximum priority levels.
     """
     clean = {k: (v or "").strip().strip(",") for k, v in fields.items()}
     extra = (extra_prompt or "").strip().strip(",")
@@ -2062,17 +2235,34 @@ def build_accurate_video_prompt(
 
     sentences: list[str] = []
 
+    level = get_priority_level(priority_level)
+    field_values: dict[str, str] = {**clean, PRIORITY_EXTRA_KEY: extra}
+    prio_keys = [
+        k
+        for k in normalize_priority_fields(priority_fields, VIDEO_PRIORITY_OPTIONS)
+        if field_values.get(k) and not (is_i2v and k == "video_subject")
+    ]
+    prio_set = set(prio_keys)
+
     # Sentence 1: Core subject + primary motion (or motion-led for I2V)
     subj_clean = _dedupe(subject)
     motion_clean = _dedupe(motion)
     expr_clean = _dedupe(expression)
     extra_clean = _dedupe(extra)
 
+    emitted_blocks: set[str] = set()
+
     if is_i2v:
-        if extra_clean:
+        if extra_clean and (not prio_keys or PRIORITY_EXTRA_KEY in prio_set):
+            emitted_blocks.add("extra")
             sentences.append(_capitalize_sentence(extra_clean))
         act_parts = [p for p in (motion_clean, expr_clean) if p]
-        if act_parts:
+        if act_parts and (
+            not prio_keys
+            or "subject_motion" in prio_set
+            or "facial_expression" in prio_set
+        ):
+            emitted_blocks.add("i2v_act")
             sentences.append(
                 _capitalize_sentence(f"The subject moves naturally: {', '.join(act_parts)}")
             )
@@ -2087,20 +2277,73 @@ def build_accurate_video_prompt(
             if lead_clean:
                 sentences.append(_capitalize_sentence(lead_clean))
 
-        if extra_clean:
+    # Camera & pacing sentence
+    def _camera_sentence() -> str:
+        parts = [p for p in (_dedupe(cam_move), _dedupe(pace)) if p]
+        return _capitalize_sentence(f"Camera: {', '.join(parts)}") if parts else ""
+
+    def _env_sentence() -> str:
+        env_txt = _dedupe(env_motion)
+        return _capitalize_sentence(f"In the background, {env_txt}") if env_txt else ""
+
+    # Emit High Priority sections right after the lead sentence, ahead of non-priority blocks
+    for p_key in prio_keys:
+        prio_sentence = ""
+        if p_key == PRIORITY_EXTRA_KEY and "extra" not in emitted_blocks and extra_clean:
+            emitted_blocks.add("extra")
+            prio_sentence = _capitalize_sentence(f"Most importantly: {extra_clean}")
+        elif p_key == "facial_expression" and not is_i2v and "expr" not in emitted_blocks and expr_clean:
+            emitted_blocks.add("expr")
+            prio_sentence = _capitalize_sentence(f"Most importantly, expression: {expr_clean}")
+        elif p_key in ("camera_movement", "motion_pace"):
+            if "camera" not in emitted_blocks:
+                emitted_blocks.add("camera")
+                prio_sentence = _camera_sentence()
+        elif p_key == "environment_motion":
+            if "env" not in emitted_blocks:
+                emitted_blocks.add("env")
+                prio_sentence = _env_sentence()
+        elif p_key == "video_lighting":
+            light_txt = _dedupe(lighting)
+            prio_sentence = _capitalize_sentence(f"Lighting: {light_txt}") if light_txt else ""
+        elif p_key == "video_camera":
+            lens_txt = _dedupe(camera)
+            prio_sentence = (
+                _capitalize_sentence(f"Lens and framing: {lens_txt}") if lens_txt else ""
+            )
+        elif p_key == "video_style":
+            style_txt = ", ".join(
+                p for p in (_dedupe(lead_style), _dedupe(style_details)) if p
+            )
+            prio_sentence = _capitalize_sentence(style_txt) if style_txt else ""
+        if prio_sentence:
+            sentences.append(prio_sentence)
+
+    # Emit remaining non-priority core sentences in chronological order
+    if is_i2v:
+        if extra_clean and "extra" not in emitted_blocks:
             sentences.append(_capitalize_sentence(extra_clean))
-        if expr_clean:
+        act_parts = [p for p in (motion_clean, expr_clean) if p]
+        if act_parts and "i2v_act" not in emitted_blocks:
+            sentences.append(
+                _capitalize_sentence(f"The subject moves naturally: {', '.join(act_parts)}")
+            )
+    else:
+        if extra_clean and "extra" not in emitted_blocks:
+            sentences.append(_capitalize_sentence(extra_clean))
+        if expr_clean and "expr" not in emitted_blocks:
             sentences.append(_capitalize_sentence(f"Expression: {expr_clean}"))
 
-    # Camera & pacing sentence
-    cam_parts = [p for p in (_dedupe(cam_move), _dedupe(pace)) if p]
-    if cam_parts:
-        sentences.append(_capitalize_sentence(f"Camera: {', '.join(cam_parts)}"))
+    if "camera" not in emitted_blocks:
+        cam_sentence = _camera_sentence()
+        if cam_sentence:
+            sentences.append(cam_sentence)
 
     # Environment motion sentence
-    env_clean = _dedupe(env_motion)
-    if env_clean:
-        sentences.append(_capitalize_sentence(f"In the background, {env_clean}"))
+    if "env" not in emitted_blocks:
+        env_sentence = _env_sentence()
+        if env_sentence:
+            sentences.append(env_sentence)
 
     # Lighting, lens, and style finish sentence
     look_parts: list[str] = []
@@ -2121,6 +2364,14 @@ def build_accurate_video_prompt(
         if fallback_subj:
             return _capitalize_sentence(fallback_subj) + "."
         return ""
+    sentences.extend(
+        _priority_reinforcement_sentence(
+            prio_keys,
+            _VIDEO_PRIORITY_NOUNS,
+            [lead_style if k == "video_style" else field_values[k] for k in prio_keys],
+            level,
+        )
+    )
     return ". ".join(sentences) + "."
 
 
@@ -2182,11 +2433,54 @@ def strip_video_motion_for_keyframe(prompt: str) -> str:
     raw_sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
     kept_sentences: list[str] = []
 
+    _temporal_priority_nouns = {
+        "camera movement",
+        "motion pace",
+        "subject motion",
+        "background motion",
+    }
+
     for sent in raw_sentences:
         ends_period = sent.endswith(".")
         body = sent.rstrip(".!?").strip()
         if re.match(r"^camera\s*:", body, re.IGNORECASE):
             # Drop dedicated camera-motion sentence ("Camera: smooth slow dolly-in...")
+            continue
+
+        acc_match = re.match(
+            r"^accurately render the exact specified\s+(.+)$", body, re.IGNORECASE
+        )
+        if acc_match:
+            raw_items = re.split(r",\s*|\s+and\s+", acc_match.group(1).strip())
+            static_items = [
+                item.strip()
+                for item in raw_items
+                if item.strip() and item.strip().lower() not in _temporal_priority_nouns
+            ]
+            if static_items:
+                joined_items = (
+                    static_items[0]
+                    if len(static_items) == 1
+                    else ", ".join(static_items[:-1]) + f" and {static_items[-1]}"
+                )
+                rebuilt = f"Accurately render the exact specified {joined_items}"
+                kept_sentences.append(f"{rebuilt}." if ends_period else rebuilt)
+            continue
+
+        must_match = re.match(r"^must clearly show\s*:\s*(.+)$", body, re.IGNORECASE)
+        if must_match:
+            kept_must: list[str] = []
+            for item in must_match.group(1).split(";"):
+                sub = item.strip()
+                if not sub or _VIDEO_MOTION_CLAUSE_RE.search(sub):
+                    continue
+                sub = _VIDEO_WORD_CLEANUP_RE.sub("", sub)
+                sub = re.sub(r"\s{2,}", " ", sub).strip(" ,;:-")
+                if sub:
+                    kept_must.append(sub)
+            if kept_must:
+                rebuilt = f"Must clearly show: {'; '.join(kept_must)}"
+                kept_sentences.append(f"{rebuilt}." if ends_period else rebuilt)
             continue
 
         clauses = [c.strip() for c in body.split(",") if c.strip()]
@@ -2243,6 +2537,10 @@ def _default_saved_prompts() -> dict[str, Any]:
         "t2i_prompt": "",
         "i2i_prompt": "",
         "t2v_prompt": "",
+        "t2i_priority_fields": [],
+        "t2i_priority_level": "strong",
+        "t2v_priority_fields": [],
+        "t2v_priority_level": "strong",
     }
 
 
@@ -2280,6 +2578,20 @@ def load_saved_prompts(path: Path | None = None) -> dict[str, Any]:
     if data.get("t2v_prompt") is not None:
         result["t2v_prompt"] = str(data["t2v_prompt"])
 
+    if isinstance(data.get("t2i_priority_fields"), list):
+        result["t2i_priority_fields"] = normalize_priority_fields(
+            data["t2i_priority_fields"], IMAGE_PRIORITY_OPTIONS
+        )
+    if str(data.get("t2i_priority_level") or "") in PRIORITY_LEVELS:
+        result["t2i_priority_level"] = str(data["t2i_priority_level"])
+
+    if isinstance(data.get("t2v_priority_fields"), list):
+        result["t2v_priority_fields"] = normalize_priority_fields(
+            data["t2v_priority_fields"], VIDEO_PRIORITY_OPTIONS
+        )
+    if str(data.get("t2v_priority_level") or "") in PRIORITY_LEVELS:
+        result["t2v_priority_level"] = str(data["t2v_priority_level"])
+
     return result
 
 
@@ -2289,6 +2601,10 @@ def save_saved_prompts(
     i2i_prompt: str | None = None,
     t2v_prompt: str | None = None,
     t2v_fields: dict[str, str] | None = None,
+    t2i_priority_fields: list[str] | tuple[str, ...] | None = None,
+    t2i_priority_level: str | None = None,
+    t2v_priority_fields: list[str] | tuple[str, ...] | None = None,
+    t2v_priority_level: str | None = None,
     path: Path | None = None,
 ) -> dict[str, Any]:
     """Atomically merges and saves prompts to disk so they persist across restarts."""
@@ -2312,6 +2628,20 @@ def save_saved_prompts(
     if t2v_prompt is not None:
         state["t2v_prompt"] = str(t2v_prompt)
 
+    if t2i_priority_fields is not None:
+        state["t2i_priority_fields"] = normalize_priority_fields(
+            t2i_priority_fields, IMAGE_PRIORITY_OPTIONS
+        )
+    if t2i_priority_level is not None and t2i_priority_level in PRIORITY_LEVELS:
+        state["t2i_priority_level"] = t2i_priority_level
+
+    if t2v_priority_fields is not None:
+        state["t2v_priority_fields"] = normalize_priority_fields(
+            t2v_priority_fields, VIDEO_PRIORITY_OPTIONS
+        )
+    if t2v_priority_level is not None and t2v_priority_level in PRIORITY_LEVELS:
+        state["t2v_priority_level"] = t2v_priority_level
+
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_suffix(target.suffix + ".tmp")
     tmp_path.write_text(
@@ -2320,3 +2650,432 @@ def save_saved_prompts(
     )
     tmp_path.replace(target)
     return state
+
+
+# ---------------------------------------------------------------------------
+# High Priority engine (must-follow sections, prompt weighting & auto negatives)
+# ---------------------------------------------------------------------------
+
+PRIORITY_EXTRA_KEY = "extra"
+
+PRIORITY_LEVELS: dict[str, dict[str, Any]] = {
+    "normal": {
+        "label": "Normal (front-loaded, 1.15x weight)",
+        "weight": 1.15,
+        "reinforce": False,
+        "repeat": False,
+    },
+    "strong": {
+        "label": "Strong (front-loaded, 1.3x weight + reinforcement)",
+        "weight": 1.3,
+        "reinforce": True,
+        "repeat": False,
+    },
+    "max": {
+        "label": "Maximum (front-loaded, 1.45x weight + repeated must-haves)",
+        "weight": 1.45,
+        "reinforce": True,
+        "repeat": True,
+    },
+}
+DEFAULT_PRIORITY_LEVEL = "strong"
+
+IMAGE_PRIORITY_OPTIONS: dict[str, str] = {
+    **{key: title for key, title, _ph in BUILDER_FIELDS},
+    PRIORITY_EXTRA_KEY: "Extra Details / Custom Prompt",
+}
+
+VIDEO_PRIORITY_OPTIONS: dict[str, str] = {
+    **{
+        key: ("Subject / Scene" if key == "video_subject" else title)
+        for key, title, _ph in VIDEO_BUILDER_FIELDS
+    },
+    PRIORITY_EXTRA_KEY: "Extra Details / Custom Prompt",
+}
+
+_IMAGE_PRIORITY_NOUNS: dict[str, str] = {
+    "art_style": "art style",
+    "nation": "ethnicity",
+    "subject": "subject",
+    "face": "facial features",
+    "appearance": "hairstyle",
+    "clothes": "outfit",
+    "pose": "pose",
+    "action": "action",
+    "background": "background setting",
+    "lighting": "lighting",
+    "style": "camera framing",
+    PRIORITY_EXTRA_KEY: "custom details",
+}
+
+_VIDEO_PRIORITY_NOUNS: dict[str, str] = {
+    "video_style": "visual style",
+    "camera_movement": "camera movement",
+    "subject_motion": "subject motion",
+    "motion_pace": "motion pace",
+    "facial_expression": "facial expression",
+    "environment_motion": "background motion",
+    "video_lighting": "lighting mood",
+    "video_camera": "lens framing",
+    "video_subject": "subject",
+    PRIORITY_EXTRA_KEY: "custom details",
+}
+
+_IMAGE_PRIORITY_NEGATIVES: dict[str, str] = {
+    "subject": "missing subject, duplicate subject, extra people",
+    "nation": "wrong ethnicity, mismatched ethnic features",
+    "face": "deformed face, asymmetrical eyes, generic face, distorted facial features",
+    "appearance": "wrong hair color, different hairstyle, messy mismatched hair",
+    "clothes": "wrong outfit, different clothing, mismatched outfit colors, missing outfit details",
+    "pose": "wrong pose, stiff pose, awkward anatomy",
+    "action": "wrong action, idle static pose, unrelated activity",
+    "lighting": "flat lighting, inconsistent lighting, harsh mismatched shadows",
+    "style": "wrong camera angle, poor framing, cropped subject",
+}
+
+_VIDEO_PRIORITY_NEGATIVES: dict[str, str] = {
+    "subject_motion": "static, frozen, motionless subject, stiff motion",
+    "facial_expression": "blank expression, expressionless face, frozen face",
+    "environment_motion": "static background, frozen background",
+    "video_lighting": "flickering light, exposure drift, flat lighting",
+    "video_camera": "out of focus subject, wrong framing, cropped subject",
+    "video_subject": "extra people, duplicate subject, identity change, morphing face",
+}
+
+_PHOTOREAL_OPPOSITE_NEGATIVE = (
+    "cartoon, anime, illustration, painting, 3d render, cgi, drawing"
+)
+_STYLIZED_OPPOSITE_NEGATIVE = (
+    "photorealistic, real photograph, live-action, photo"
+)
+_DAY_OPPOSITE_NEGATIVE = "night, dark night sky, moonlight"
+_NIGHT_OPPOSITE_NEGATIVE = "daylight, bright midday sun, daytime sky"
+
+_SLOW_PACE_RE = re.compile(r"\b(slow|gentle|calm|soft|lazy|graceful|unhurried|leisurely|floating)\b", re.IGNORECASE)
+_FAST_PACE_RE = re.compile(r"\b(fast|rapid|dynamic|energetic|quick|explosive|high-speed|swift)\b", re.IGNORECASE)
+_PLAIN_BG_RE = re.compile(r"\b(studio|plain|backdrop|solid|seamless|white background|black background)\b", re.IGNORECASE)
+
+_PROMPT_WEIGHT_RE = re.compile(r"\(([^()]*?):\s*(-?\d+(?:\.\d+)?)\s*\)")
+
+
+def normalize_priority_fields(
+    priority_fields: list[str] | tuple[str, ...] | None,
+    allowed: dict[str, str] | None = None,
+) -> list[str]:
+    """Returns unique, valid priority keys preserving the user's selection order."""
+    allowed_keys = set((allowed or {**IMAGE_PRIORITY_OPTIONS, **VIDEO_PRIORITY_OPTIONS}).keys())
+    result: list[str] = []
+    for key in priority_fields or []:
+        k = str(key or "").strip()
+        if k and k in allowed_keys and k not in result:
+            result.append(k)
+    return result
+
+
+def get_priority_level(priority_level: str | None) -> dict[str, Any]:
+    return PRIORITY_LEVELS.get(str(priority_level or ""), PRIORITY_LEVELS[DEFAULT_PRIORITY_LEVEL])
+
+
+def has_prompt_weights(prompt: str) -> bool:
+    """True when the prompt contains explicit A1111-style `(text:1.3)` weight groups."""
+    return bool(_PROMPT_WEIGHT_RE.search(prompt or ""))
+
+
+def strip_prompt_weights(prompt: str) -> str:
+    """Converts `(text:1.3)` weight syntax into plain text for T5/LLM encoders."""
+    text = prompt or ""
+    prev = None
+    while prev != text:
+        prev = text
+        text = _PROMPT_WEIGHT_RE.sub(lambda m: m.group(1), text)
+    text = text.replace("\\(", "(").replace("\\)", ")")
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def parse_prompt_weights(prompt: str) -> list[tuple[str, float]]:
+    """Parses A1111-style attention syntax into (text, weight) segments.
+
+    Supports `(text:1.3)`, `(text)` (x1.1), `[text]` (/1.1), nesting, and `\\(` escapes.
+    """
+    text = prompt or ""
+    res: list[list[Any]] = []
+    round_stack: list[int] = []
+    square_stack: list[int] = []
+    round_mult = 1.1
+    square_mult = 1 / 1.1
+
+    def _multiply_range(start: int, multiplier: float) -> None:
+        for pos in range(start, len(res)):
+            res[pos][1] *= multiplier
+
+    token_re = re.compile(
+        r"\\\(|\\\)|\\\[|\\\]|\\\\|\\|\(|\[|:\s*(-?\d+(?:\.\d+)?)\s*\)|\)|\]|[^\\()\[\]:]+|:"
+    )
+    for match in token_re.finditer(text):
+        tok = match.group(0)
+        weight_val = match.group(1)
+        if tok.startswith("\\"):
+            res.append([tok[-1] if len(tok) > 1 else "\\", 1.0])
+        elif tok == "(":
+            round_stack.append(len(res))
+        elif tok == "[":
+            square_stack.append(len(res))
+        elif weight_val is not None and round_stack:
+            _multiply_range(round_stack.pop(), float(weight_val))
+        elif tok == ")" and round_stack:
+            _multiply_range(round_stack.pop(), round_mult)
+        elif tok == "]" and square_stack:
+            _multiply_range(square_stack.pop(), square_mult)
+        elif weight_val is not None:
+            res.append([tok, 1.0])
+        else:
+            res.append([tok, 1.0])
+
+    for pos in round_stack:
+        _multiply_range(pos, round_mult)
+    for pos in square_stack:
+        _multiply_range(pos, square_mult)
+
+    merged: list[tuple[str, float]] = []
+    for seg_text, seg_w in res:
+        if not seg_text:
+            continue
+        w = round(float(seg_w), 4)
+        if merged and abs(merged[-1][1] - w) < 1e-6:
+            merged[-1] = (merged[-1][0] + seg_text, w)
+        else:
+            merged.append((seg_text, w))
+    if not merged:
+        merged = [("", 1.0)]
+    return merged
+
+
+def _escape_weight_parens(text: str) -> str:
+    return (text or "").replace("(", "\\(").replace(")", "\\)")
+
+
+def _escape_non_weight_parens(text: str) -> str:
+    """Escapes literal parentheses while keeping explicit `(phrase:1.3)` weight syntax intact."""
+    raw = text or ""
+    if not raw:
+        return ""
+    if not has_prompt_weights(raw):
+        return _escape_weight_parens(raw)
+
+    saved: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        idx = len(saved)
+        saved.append(match.group(0))
+        return f"\x00W{idx}\x00"
+
+    masked = _PROMPT_WEIGHT_RE.sub(_stash, raw)
+    escaped = _escape_weight_parens(masked)
+    for idx, original in enumerate(saved):
+        escaped = escaped.replace(f"\x00W{idx}\x00", original)
+    return escaped
+
+
+def _wrap_weight(text: str, weight: float) -> str:
+    clean = (text or "").strip().strip(",")
+    if not clean:
+        return ""
+    if _PROMPT_WEIGHT_RE.fullmatch(clean):
+        return clean
+    return f"({_escape_non_weight_parens(clean)}:{weight:g})"
+
+
+def merge_negative_prompts(*parts: str | None) -> str:
+    """Merges negative prompts, deduplicating comma terms case-insensitively."""
+    seen: set[str] = set()
+    kept: list[str] = []
+    for part in parts:
+        for piece in (part or "").split(","):
+            sub = piece.strip()
+            norm = re.sub(r"\s+", " ", sub.lower())
+            if sub and norm not in seen:
+                seen.add(norm)
+                kept.append(sub)
+    return ", ".join(kept)
+
+
+def build_priority_negative_prompt(
+    fields: dict[str, str],
+    priority_fields: list[str] | tuple[str, ...] | None,
+    *,
+    mode: str = "image",
+    is_i2v: bool = False,
+) -> str:
+    """Builds auto negative terms that suppress failure modes for High Priority sections."""
+    clean = {k: (v or "").strip() for k, v in (fields or {}).items()}
+    if mode == "video":
+        keys = normalize_priority_fields(priority_fields, VIDEO_PRIORITY_OPTIONS)
+        if is_i2v:
+            keys = [k for k in keys if k != "video_subject"]
+    else:
+        keys = normalize_priority_fields(priority_fields, IMAGE_PRIORITY_OPTIONS)
+
+    terms: list[str] = []
+    for key in keys:
+        value = clean.get(key, "")
+        if key == PRIORITY_EXTRA_KEY or not value:
+            continue
+
+        if mode == "video":
+            if key == "video_style":
+                stylized = value in _STYLIZED_VIDEO_STYLE_NAMES or any(
+                    tok in value.lower() for tok in _STYLIZED_VIDEO_STYLE_TOKENS
+                )
+                terms.append(
+                    _STYLIZED_OPPOSITE_NEGATIVE if stylized else _PHOTOREAL_OPPOSITE_NEGATIVE
+                )
+            elif key == "camera_movement":
+                if _STATIC_CAMERA_RE.search(value):
+                    terms.append("camera shake, camera movement, zoom, panning")
+                elif _MOVING_CAMERA_RE.search(value):
+                    terms.append("static camera, frozen frame")
+            elif key == "motion_pace":
+                if _FAST_PACE_RE.search(value):
+                    terms.append("slow motion, sluggish movement")
+                elif _SLOW_PACE_RE.search(value):
+                    terms.append("fast motion, jerky motion, rushed movement")
+            elif key == "video_lighting":
+                terms.append(_VIDEO_PRIORITY_NEGATIVES[key])
+                if _NIGHT_SCENE_RE.search(value):
+                    terms.append(_NIGHT_OPPOSITE_NEGATIVE)
+                elif _DAY_LIGHTING_RE.search(value):
+                    terms.append(_DAY_OPPOSITE_NEGATIVE)
+            elif key in _VIDEO_PRIORITY_NEGATIVES:
+                terms.append(_VIDEO_PRIORITY_NEGATIVES[key])
+            continue
+
+        if key == "art_style":
+            stylized = value not in _PHOTOREAL_ART_STYLES and (
+                value in ART_STYLE_OPTIONS or is_stylized_prompt("", value)
+            )
+            terms.append(
+                _STYLIZED_OPPOSITE_NEGATIVE if stylized else _PHOTOREAL_OPPOSITE_NEGATIVE
+            )
+        elif key == "background":
+            if _PLAIN_BG_RE.search(value):
+                terms.append("wrong location, mismatched background")
+            else:
+                terms.append("wrong location, mismatched background, plain empty backdrop")
+            if _NIGHT_SCENE_RE.search(value):
+                terms.append(_NIGHT_OPPOSITE_NEGATIVE)
+        elif key == "lighting":
+            terms.append(_IMAGE_PRIORITY_NEGATIVES[key])
+            if _NIGHT_SCENE_RE.search(value):
+                terms.append(_NIGHT_OPPOSITE_NEGATIVE)
+            elif _DAY_LIGHTING_RE.search(value):
+                terms.append(_DAY_OPPOSITE_NEGATIVE)
+        elif key in _IMAGE_PRIORITY_NEGATIVES:
+            terms.append(_IMAGE_PRIORITY_NEGATIVES[key])
+
+    return merge_negative_prompts(*terms)
+
+
+def _priority_reinforcement_sentence(
+    keys: list[str],
+    nouns: dict[str, str],
+    must_have_clauses: list[str],
+    level: dict[str, Any],
+) -> list[str]:
+    """Closing sentences that remind T5/LLM encoders which details matter most."""
+    if not keys or not level.get("reinforce"):
+        return []
+    labels = [nouns[k] for k in keys if k in nouns]
+    sentences: list[str] = []
+    if labels:
+        if len(labels) == 1:
+            joined = labels[0]
+        else:
+            joined = ", ".join(labels[:-1]) + f" and {labels[-1]}"
+        sentences.append(f"Accurately render the exact specified {joined}")
+    if level.get("repeat"):
+        clauses = [c for c in must_have_clauses if c]
+        if clauses:
+            sentences.append(_capitalize_sentence(f"Must clearly show: {'; '.join(clauses)}"))
+    return sentences
+
+
+I2I_PRIORITY_OPTIONS: dict[str, str] = {
+    "preserve_face": "Keep Original Face & Identity",
+    "preserve_pose": "Keep Original Pose & Framing",
+    "preserve_clothes": "Keep Original Outfit",
+    "preserve_background": "Keep Original Background",
+    "preserve_lighting": "Keep Original Lighting",
+    "strong_remix": "Strongly Apply Remix Prompt",
+}
+
+_I2I_PRIORITY_PHRASES: dict[str, str] = {
+    "preserve_face": "preserve the exact same face, facial structure, and identity",
+    "preserve_pose": "keep the exact original pose, body proportions, and framing",
+    "preserve_clothes": "keep the exact same outfit, clothing style, and fabric details",
+    "preserve_background": "keep the exact same background and environment",
+    "preserve_lighting": "maintain the original lighting direction and color mood",
+}
+
+_I2I_PRIORITY_NEGATIVES: dict[str, str] = {
+    "preserve_face": "different face, changed identity, altered facial features, deformed face",
+    "preserve_pose": "changed pose, altered composition, distorted anatomy, cropped subject",
+    "preserve_clothes": "different outfit, changed clothing, mismatched outfit colors",
+    "preserve_background": "different background, replaced scenery, mismatched location",
+    "preserve_lighting": "inconsistent lighting, harsh lighting shift, flat lighting",
+}
+
+
+def apply_i2i_priority_to_prompt(
+    prompt: str,
+    priority_keys: list[str] | tuple[str, ...] | None,
+    *,
+    priority_level: str = DEFAULT_PRIORITY_LEVEL,
+    model_key: str = "z-image-turbo-4bit",
+) -> str:
+    """Applies High Priority preservation/emphasis directives to an Image-to-Image remix prompt."""
+    clean = (prompt or "").strip()
+    if not clean:
+        return ""
+    keys = normalize_priority_fields(priority_keys, I2I_PRIORITY_OPTIONS)
+    if not keys:
+        return clean
+
+    level = get_priority_level(priority_level)
+    weight = float(level["weight"])
+    preserve_phrases = [_I2I_PRIORITY_PHRASES[k] for k in keys if k in _I2I_PRIORITY_PHRASES]
+    strong_remix = "strong_remix" in keys
+
+    if model_key == "dreamshaper-8":
+        parts: list[str] = []
+        if strong_remix:
+            parts.append(_wrap_weight(clean, weight))
+        else:
+            parts.append(_escape_non_weight_parens(clean))
+        for phrase in preserve_phrases:
+            parts.append(_wrap_weight(phrase, weight))
+        return ", ".join(p for p in parts if p)
+
+    sentences: list[str] = []
+    if strong_remix:
+        sentences.append(_capitalize_sentence(f"Most importantly, apply these exact edits: {clean.rstrip('.')}"))
+    else:
+        sentences.append(_capitalize_sentence(clean.rstrip(".")))
+
+    if preserve_phrases:
+        sentences.append(
+            _capitalize_sentence(f"Strictly {', '.join(preserve_phrases)}")
+        )
+    if level.get("repeat"):
+        repeat_items = ([clean.rstrip(".")] if strong_remix else []) + preserve_phrases
+        if repeat_items:
+            sentences.append(_capitalize_sentence(f"Must strictly honor: {'; '.join(repeat_items)}"))
+    return ". ".join(sentences) + "."
+
+
+def build_i2i_priority_negative_prompt(
+    priority_keys: list[str] | tuple[str, ...] | None,
+) -> str:
+    """Builds auto negative terms matching Image-to-Image High Priority Focus selections."""
+    keys = normalize_priority_fields(priority_keys, I2I_PRIORITY_OPTIONS)
+    terms = [_I2I_PRIORITY_NEGATIVES[k] for k in keys if k in _I2I_PRIORITY_NEGATIVES]
+    return merge_negative_prompts(*terms)

@@ -29,6 +29,8 @@ from prompt_builder import (
     apply_face_diversity_to_prompt,
     build_video_continuation_prompt,
     derive_face_seed,
+    has_prompt_weights,
+    strip_prompt_weights,
     strip_video_motion_for_keyframe,
 )
 
@@ -226,6 +228,11 @@ def enhance_video_prompts(
     """Combines optional Realism Boost tokens with Wan 2.2 anti-overexposure negatives."""
     clean_prompt = (prompt or "").strip()
     user_neg = (negative_prompt or "").strip()
+    # Wan 2.2's UMT5 encoder can't parse `(text:1.3)` weights: keep text, drop syntax
+    if has_prompt_weights(clean_prompt):
+        clean_prompt = strip_prompt_weights(clean_prompt)
+    if has_prompt_weights(user_neg):
+        user_neg = strip_prompt_weights(user_neg)
 
     if not realism_boost:
         return clean_prompt, (user_neg or None)

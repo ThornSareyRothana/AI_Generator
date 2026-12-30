@@ -401,3 +401,215 @@ def test_every_image_and_video_builder_section_has_at_least_100_unique_options()
 
     for v_style_name in prompt_builder.VIDEO_FIELD_OPTIONS["video_style"]:
         assert prompt_builder.VIDEO_STYLE_OPTIONS.get(v_style_name)
+
+
+def test_prompt_weight_parsing_and_stripping() -> None:
+    assert not prompt_builder.has_prompt_weights("plain prompt (35mm film)")
+    assert prompt_builder.has_prompt_weights("a (red silk dress:1.3) in rain")
+
+    parsed = prompt_builder.parse_prompt_weights(
+        "a (cat:1.3), [dog], ((bird)), \\(literal\\), Camera: 35mm"
+    )
+    assert parsed == [
+        ("a ", 1.0),
+        ("cat", 1.3),
+        (", ", 1.0),
+        ("dog", 0.9091),
+        (", ", 1.0),
+        ("bird", 1.21),
+        (", (literal), Camera: 35mm", 1.0),
+    ]
+    assert (
+        prompt_builder.strip_prompt_weights("portrait, (wearing red hanfu:1.3), \\(35mm\\)")
+        == "portrait, wearing red hanfu, (35mm)"
+    )
+
+
+def test_high_priority_image_prompt_dreamshaper_llm_and_edge_cases() -> None:
+    fields = {
+        "art_style": "Realistic (Photorealistic)",
+        "nation": "Korean",
+        "subject": "young woman",
+        "face": "cute gentle face",
+        "appearance": "long wavy black hair",
+        "clothes": "red silk hanfu, gold embroidery",
+        "pose": "sitting gracefully on wooden steps",
+        "action": "walking briskly across a bridge",
+        "background": "bamboo forest at night",
+        "lighting": "soft moonlight",
+        "style": "35mm film (Kodak Portra)",
+    }
+
+    # DreamShaper 8: weighted & front-loaded right after subject, preserving user weights
+    ds = prompt_builder.build_accurate_prompt(
+        fields,
+        extra_prompt="gold (hairpin:1.5)",
+        model_key="dreamshaper-8",
+        priority_fields=["clothes", "background", "extra"],
+        priority_level="strong",
+    )
+    assert ds.startswith(
+        "Korean young woman, (wearing red silk hanfu, gold embroidery:1.3), "
+        "(in bamboo forest at night:1.3), (gold (hairpin:1.5):1.3)"
+    )
+    assert "35mm film \\(Kodak Portra\\)" in ds
+
+    # Face diversity on DreamShaper 8 must NOT split inside a weighted group containing a comma
+    ds_faced = prompt_builder.apply_face_diversity_to_prompt(
+        ds, face_seed=104729, mode="auto", model_key="dreamshaper-8"
+    )
+    assert "(wearing red silk hanfu, gold embroidery:1.3)" in ds_faced
+
+    # Body type stripping must keep weighted parentheses syntactically valid
+    ds_body = prompt_builder.apply_body_type_to_prompt(
+        "Korean woman, (close-up portrait, red hanfu:1.3), (close-up:1.3), golden hour",
+        body_type="full_body",
+        model_key="dreamshaper-8",
+    )
+    assert "(:1.3)" not in ds_body
+    assert "(, " not in ds_body
+    assert "(red hanfu:1.3)" in ds_body
+    assert "cropped feet" in prompt_builder.build_body_type_negative_prompt("full_body")
+    assert "feet visible" in prompt_builder.build_body_type_negative_prompt("half_body")
+
+    # Z-Image / FLUX: natural emphasis + reinforcement + repeated must-haves on max
+    llm_max = prompt_builder.build_accurate_prompt(
+        fields,
+        extra_prompt="holding a paper lantern",
+        model_key="z-image-turbo-4bit",
+        priority_fields=["clothes", "background"],
+        priority_level="max",
+    )
+    assert "Most importantly: wearing red silk hanfu, gold embroidery, set in bamboo forest at night." in llm_max
+    assert "Accurately render the exact specified outfit and background setting." in llm_max
+    assert "Must clearly show: wearing red silk hanfu, gold embroidery; set in bamboo forest at night." in llm_max
+
+    # Pose vs Action conflict honors Pose when Pose is explicitly marked High Priority
+    pose_prio = prompt_builder.build_accurate_prompt(
+        fields,
+        model_key="z-image-turbo-4bit",
+        priority_fields=["pose"],
+        priority_level="normal",
+    )
+    assert "sitting gracefully on wooden steps" in pose_prio
+    assert "walking briskly" not in pose_prio
+    pose_warnings = prompt_builder.detect_prompt_conflicts(
+        fields, priority_fields=["pose"]
+    )
+    assert any("prioritizes Pose (High Priority)" in w for w in pose_warnings)
+
+
+def test_high_priority_video_prompt_and_keyframe_strip() -> None:
+    v_fields = {
+        "video_style": "Cinematic Realistic Film",
+        "video_subject": "young woman in a red silk dress",
+        "subject_motion": "turns head slowly and smiles",
+        "facial_expression": "warm gentle smile",
+        "camera_movement": "smooth slow dolly-in toward subject",
+        "motion_pace": "gentle slow motion",
+        "environment_motion": "cherry blossom petals drifting in the breeze",
+        "video_lighting": "warm golden hour sunlight",
+        "video_camera": "85mm f/1.4 cinema prime lens",
+    }
+
+    t2v_prio = prompt_builder.build_accurate_video_prompt(
+        v_fields,
+        extra_prompt="holding a silk fan",
+        is_i2v=False,
+        priority_fields=["video_lighting", "camera_movement"],
+        priority_level="max",
+    )
+    # Prioritized lighting & camera move ahead of non-prioritized extra details & expression
+    assert t2v_prio.index("Lighting: warm golden hour sunlight") < t2v_prio.index("Holding a silk fan")
+    assert t2v_prio.index("Camera: smooth slow dolly-in toward subject") < t2v_prio.index("Holding a silk fan")
+    assert "Accurately render the exact specified lighting mood and camera movement." in t2v_prio
+    assert "Must clearly show: warm golden hour sunlight; smooth slow dolly-in toward subject." in t2v_prio
+
+    # Keyframe stripping drops temporal motion priorities while keeping visual still-frame priorities
+    kf = prompt_builder.strip_video_motion_for_keyframe(t2v_prio)
+    assert "dolly-in" not in kf.lower()
+    assert "camera movement" not in kf.lower()
+    assert "lighting mood" in kf.lower()
+    assert "warm golden hour sunlight" in kf.lower()
+
+    # I2V ignores video_subject even if selected in priority_fields
+    i2v_prio = prompt_builder.build_accurate_video_prompt(
+        v_fields,
+        extra_prompt="soft wind through hair",
+        is_i2v=True,
+        priority_fields=["video_subject", "video_lighting"],
+        priority_level="strong",
+    )
+    assert "red silk dress" not in i2v_prio
+    assert "Lighting: warm golden hour sunlight" in i2v_prio
+
+
+def test_priority_negatives_i2i_priority_and_persistence(tmp_path: Path) -> None:
+    img_neg = prompt_builder.build_priority_negative_prompt(
+        {
+            "art_style": "Realistic (Photorealistic)",
+            "clothes": "red silk hanfu",
+            "background": "bamboo forest at night",
+            "lighting": "soft moonlight",
+        },
+        ["art_style", "clothes", "background", "lighting"],
+    )
+    assert "wrong outfit" in img_neg
+    assert "wrong location" in img_neg
+    assert "cartoon, anime" in img_neg
+    assert "daylight, bright midday sun" in img_neg
+
+    anime_neg = prompt_builder.build_priority_negative_prompt(
+        {"art_style": "Anime (Japanese 2D)"}, ["art_style"]
+    )
+    assert "photorealistic" in anime_neg
+
+    vid_neg = prompt_builder.build_priority_negative_prompt(
+        {
+            "video_style": "Cinematic Realistic Film",
+            "camera_movement": "locked-off tripod shot",
+            "motion_pace": "gentle slow motion",
+            "video_subject": "woman in red dress",
+        },
+        ["video_style", "camera_movement", "motion_pace", "video_subject"],
+        mode="video",
+        is_i2v=True,
+    )
+    assert "camera shake" in vid_neg
+    assert "fast motion" in vid_neg
+    assert "identity change" not in vid_neg  # video_subject skipped in I2V
+
+    # Image-to-Image High Priority Focus
+    i2i_ds = prompt_builder.apply_i2i_priority_to_prompt(
+        "watercolor painting, warm sunset",
+        ["preserve_face", "strong_remix"],
+        priority_level="strong",
+        model_key="dreamshaper-8",
+    )
+    assert "(watercolor painting, warm sunset:1.3)" in i2i_ds
+    assert "(preserve the exact same face, facial structure, and identity:1.3)" in i2i_ds
+
+    i2i_llm = prompt_builder.apply_i2i_priority_to_prompt(
+        "watercolor painting, warm sunset",
+        ["preserve_face", "preserve_clothes"],
+        priority_level="max",
+        model_key="z-image-turbo-4bit",
+    )
+    assert "Strictly preserve the exact same face" in i2i_llm
+    assert "Must strictly honor:" in i2i_llm
+    assert "changed identity" in prompt_builder.build_i2i_priority_negative_prompt(["preserve_face"])
+
+    # Persistence round-trip for priority fields & levels
+    target = tmp_path / "prio_saved.json"
+    prompt_builder.save_saved_prompts(
+        t2i_priority_fields=["clothes", "background", "invalid_key"],
+        t2i_priority_level="max",
+        t2v_priority_fields=["camera_movement", "video_lighting"],
+        t2v_priority_level="normal",
+        path=target,
+    )
+    loaded = prompt_builder.load_saved_prompts(path=target)
+    assert loaded["t2i_priority_fields"] == ["clothes", "background"]
+    assert loaded["t2i_priority_level"] == "max"
+    assert loaded["t2v_priority_fields"] == ["camera_movement", "video_lighting"]
+    assert loaded["t2v_priority_level"] == "normal"

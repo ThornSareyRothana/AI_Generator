@@ -759,3 +759,107 @@ def test_generate_image_face_variety_auto_locked_and_i2i_preservation(tmp_path: 
     assert len(ds_prompts) == 2
     assert len(set(ds_prompts)) == 2
     assert len(res_ds.images) == 2
+
+
+def test_encode_sd15_weighted_prompt_scales_embeddings_and_strips_for_mflux(tmp_path: Path) -> None:
+    import torch
+
+    class FakeClipTokenizer:
+        model_max_length = 77
+        bos_token_id = 49406
+        eos_token_id = 49407
+        pad_token_id = 49407
+
+        def __call__(self, text: str, add_special_tokens: bool = False, truncation: bool = False):
+            words = [w for w in text.split() if w]
+            return {"input_ids": [100 + (i % 500) for i in range(len(words))]}
+
+    class ZeroMeanTextEncoder:
+        device = torch.device("cpu")
+
+        def __call__(self, ids: torch.Tensor):
+            # Alternating +1 / -1 simulates zero-mean CLIP final_layer_norm output
+            pattern = torch.tensor(
+                [1.0 if i % 2 == 0 else -1.0 for i in range(16)], dtype=torch.float32
+            )
+            return (pattern.view(1, 1, 16).expand(ids.shape[0], ids.shape[1], 16).clone(),)
+
+    fake_pipe = pytypes.SimpleNamespace(
+        tokenizer=FakeClipTokenizer(),
+        text_encoder=ZeroMeanTextEncoder(),
+    )
+
+    # Short weighted prompt (<75 tokens) MUST use weighted embedding path
+    weighted = local_image_gen._encode_sd15_long_prompt(
+        fake_pipe,
+        "portrait of woman, (red silk hanfu:1.4), sunlight",
+        "blurry",
+        "cpu",
+    )
+    assert weighted is not None
+    pos_emb, neg_emb = weighted
+    assert pos_emb.shape == (1, 77, 16)
+    assert neg_emb.shape == (1, 77, 16)
+    # RMS preserved (~1.0), no NaN/Inf, no sign flip on zero-mean embeddings
+    assert torch.isfinite(pos_emb).all()
+    assert abs(float(pos_emb.float().pow(2).mean().sqrt()) - 1.0) < 1e-4
+    # Token 1 ("portrait", weight 1.0) vs token 4 ("red", weight 1.4): exact 1.4x ratio & same sign
+    unweighted_norm = float(pos_emb[0, 1].norm())
+    emphasized_norm = float(pos_emb[0, 4].norm())
+    assert abs((emphasized_norm / unweighted_norm) - 1.4) < 1e-3
+    assert float(pos_emb[0, 4, 0]) > 0.0
+
+    # Long weighted prompt (>75 tokens) chunks cleanly across 2 CLIP windows
+    long_weighted = " ".join(f"tok{i}" for i in range(80)) + " (golden lantern:1.3)"
+    long_res = local_image_gen._encode_sd15_long_prompt(fake_pipe, long_weighted, "", "cpu")
+    assert long_res is not None
+    assert long_res[0].shape == (1, 154, 16)
+    assert long_res[1].shape == (1, 154, 16)
+
+    # End-to-end: DreamShaper uses prompt_embeds for weighted prompt
+    ds_kwargs: dict[str, object] = {}
+    pil_out = Image.new("RGB", (512, 512), color=(90, 130, 170))
+
+    def fake_ds_call(**kwargs):
+        ds_kwargs.update(kwargs)
+        return pytypes.SimpleNamespace(images=[pil_out])
+
+    mock_ds = MagicMock(side_effect=fake_ds_call)
+    mock_ds._base_scheduler_config = {"num_train_timesteps": 1000}
+    mock_ds.tokenizer = FakeClipTokenizer()
+    mock_ds.text_encoder = ZeroMeanTextEncoder()
+
+    with patch("local_image_gen._instantiate_model", return_value=mock_ds):
+        local_image_gen.generate_image(
+            prompt="portrait, (red silk hanfu:1.3)",
+            model_key="dreamshaper-8",
+            width=512,
+            height=512,
+            steps=4,
+            seed=11,
+            negative_prompt="blurry",
+            output_dir=tmp_path,
+        )
+    assert "prompt_embeds" in ds_kwargs
+    assert "prompt" not in ds_kwargs
+
+    # End-to-end: MLX/Z-Image strips (term:1.3) syntax cleanly before model.generate_image
+    seen_mflux_prompts: list[str] = []
+
+    class FakeMflux:
+        def generate_image(self, **kwargs):
+            seen_mflux_prompts.append(str(kwargs["prompt"]))
+            return pytypes.SimpleNamespace(image=pil_out)
+
+    with patch("local_image_gen._instantiate_model", return_value=FakeMflux()):
+        local_image_gen.generate_image(
+            prompt="portrait, (red silk hanfu:1.3)",
+            model_key="z-image-turbo-4bit",
+            width=512,
+            height=512,
+            steps=4,
+            seed=11,
+            face_variety="off",
+            output_dir=tmp_path,
+        )
+    assert seen_mflux_prompts == ["portrait, red silk hanfu"]
