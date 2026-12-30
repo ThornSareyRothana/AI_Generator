@@ -1,4 +1,4 @@
-"""Local Apple Silicon video generation powered by Wan 2.2 TI2V-5B & mlx-video."""
+"""Local cross-platform video generation powered by Wan 2.2 TI2V-5B (Apple MLX & PyTorch Diffusers)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,9 @@ from download_worker import get_repo_cached_bytes
 from local_image_gen import (
     DownloadManager,
     clear_model_cache,
+    get_hardware_profile,
+    get_photo_first_keyframe_model_key,
+    is_mlx_video_supported,
     resolve_seed,
     slugify,
 )
@@ -44,7 +47,7 @@ VIDEO_MODEL_SPECS: dict[str, dict[str, Any]] = {
         "label": "Wan 2.2 TI2V-5B 8-bit MLX",
         "description": (
             "Alibaba Wan 2.2 5B hybrid Text+Image-to-Video model (8-bit MLX, 24fps). "
-            "Best realism for 32 GB Apple Silicon Macs (up to 15s via seamless I2V chaining)."
+            "Best realism for Apple Silicon Macs (up to 15s via seamless I2V chaining)."
         ),
         "default_steps": 24,
         "min_steps": 8,
@@ -54,7 +57,45 @@ VIDEO_MODEL_SPECS: dict[str, dict[str, Any]] = {
         "fps": 24,
         "supports_i2v": True,
     },
+    "wan2.2-ti2v-5b-diffusers": {
+        "backend": "diffusers-wan",
+        "repo_id": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        "download_gb": 21.5,
+        "label": "Wan 2.2 TI2V-5B (CUDA / CPU)",
+        "description": (
+            "Alibaba Wan 2.2 5B hybrid Text+Image-to-Video via PyTorch Diffusers "
+            "(BF16 on NVIDIA CUDA GPUs with automatic CPU offload, 24fps, up to 15s via I2V chaining)."
+        ),
+        "default_steps": 24,
+        "min_steps": 8,
+        "max_steps": 50,
+        "default_guidance": 4.0,
+        "default_shift": 5.0,
+        "fps": 24,
+        "supports_i2v": True,
+    },
 }
+
+
+def get_available_video_model_keys() -> list[str]:
+    """Returns video model keys supported on the current OS / accelerator."""
+    if is_mlx_video_supported():
+        return ["wan2.2-ti2v-5b-q8"]
+    return ["wan2.2-ti2v-5b-diffusers"]
+
+
+def get_video_engine_label(model_key: str) -> str:
+    """Returns a concise video accelerator label for UI badges and captions."""
+    spec = VIDEO_MODEL_SPECS.get(model_key) or {}
+    fps = int(spec.get("fps", 24))
+    if spec.get("backend") == "mlx-video":
+        return f"Apple MLX · {fps}fps"
+    hw = get_hardware_profile()
+    if hw["cuda_available"]:
+        return f"CUDA BF16 · {fps}fps"
+    if hw["mps_available"]:
+        return f"Apple MPS · {fps}fps"
+    return f"PyTorch CPU · {fps}fps"
 
 VIDEO_ASPECT_PRESETS: dict[str, tuple[int, int]] = {
     "16:9 Fast Preview (640x384)": (640, 384),
@@ -323,9 +364,10 @@ def is_video_model_cached(model_key: str, cache_dir: Path | None = None) -> bool
             from huggingface_hub import snapshot_download
 
             snap_path = Path(snapshot_download(repo_id=repo_id, local_files_only=True))
-            return (snap_path / "config.json").is_file() and any(
-                snap_path.rglob("*.safetensors")
-            )
+            has_manifest = (snap_path / "config.json").is_file() or (
+                snap_path / "model_index.json"
+            ).is_file()
+            return has_manifest and any(snap_path.rglob("*.safetensors"))
         except Exception:
             return False
 
@@ -346,7 +388,7 @@ def is_video_model_cached(model_key: str, cache_dir: Path | None = None) -> bool
         if not snap.is_dir():
             continue
         has_weights = any(snap.rglob("*.safetensors"))
-        has_cfg = (snap / "config.json").exists()
+        has_cfg = (snap / "config.json").exists() or (snap / "model_index.json").exists()
         if has_weights and has_cfg:
             return True
     return False
@@ -420,14 +462,14 @@ def format_video_model_label(model_key: str) -> str:
 
 
 class VideoJobManager:
-    """Manages an isolated background subprocess for Wan 2.2 MLX video generation."""
+    """Manages an isolated background subprocess for Wan 2.2 (MLX or Diffusers) video generation."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._status = VideoJobStatus(
             status="idle",
-            model_key=next(iter(VIDEO_MODEL_SPECS)),
+            model_key=get_available_video_model_keys()[0],
         )
 
     @staticmethod
@@ -558,7 +600,7 @@ class VideoJobManager:
     def start(
         self,
         prompt: str,
-        model_key: str = "wan2.2-ti2v-5b-q8",
+        model_key: str | None = None,
         width: int = 832,
         height: int = 480,
         num_frames: int = 73,
@@ -583,10 +625,12 @@ class VideoJobManager:
         if not prompt_text:
             raise ValueError("Video prompt cannot be empty.")
 
-        if model_key not in VIDEO_MODEL_SPECS:
+        resolved_model_key = model_key or get_available_video_model_keys()[0]
+        if resolved_model_key not in VIDEO_MODEL_SPECS:
             raise ValueError(
-                f"Unknown video model {model_key!r}. Valid options: {list(VIDEO_MODEL_SPECS.keys())}"
+                f"Unknown video model {resolved_model_key!r}. Valid options: {list(VIDEO_MODEL_SPECS.keys())}"
             )
+        model_key = resolved_model_key
         spec = VIDEO_MODEL_SPECS[model_key]
 
         if scheduler_key not in VIDEO_SCHEDULERS:
@@ -681,7 +725,9 @@ class VideoJobManager:
             )
             total_steps = num_steps * len(segments)
 
+            kf_model_key = get_photo_first_keyframe_model_key()
             job_payload = {
+                "backend": spec["backend"],
                 "model_dir": str(model_dir),
                 "prompt": final_prompt,
                 "continuation_prompt": continuation_prompt,
@@ -691,6 +737,7 @@ class VideoJobManager:
                 "height": valid_h,
                 "keyframe_width": kf_w,
                 "keyframe_height": kf_h,
+                "keyframe_model_key": kf_model_key,
                 "num_frames": valid_frames,
                 "segments": segments,
                 "trim_first_frames": trim_first,
@@ -726,11 +773,15 @@ class VideoJobManager:
 
             worker_script = Path(__file__).resolve().parent / "video_worker.py"
             clip_label = f"{len(segments)} clip{'s' if len(segments) > 1 else ''}"
+            backend_tag = "MLX" if spec["backend"] == "mlx-video" else "Diffusers"
+            worker_env = dict(os.environ)
+            worker_env["PYTHONUTF8"] = "1"
+            worker_env["PYTHONIOENCODING"] = "utf-8"
             with self._lock:
                 self._status = VideoJobStatus(
                     status="running",
                     model_key=model_key,
-                    stage=f"Starting Wan 2.2 MLX worker ({clip_label})...",
+                    stage=f"Starting Wan 2.2 {backend_tag} worker ({clip_label})...",
                     step=0,
                     total_steps=total_steps,
                     percent=0.0,
@@ -750,7 +801,10 @@ class VideoJobManager:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     bufsize=1,
+                    env=worker_env,
                 )
                 self._proc = proc
 

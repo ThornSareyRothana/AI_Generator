@@ -1,4 +1,4 @@
-"""Streamlit Web UI for 100% Local Apple Silicon AI Image Generation."""
+"""Streamlit Web UI for 100% Local Cross-Platform AI Image & Video Generation (Windows CUDA/CPU & Apple Silicon)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,11 @@ from local_image_gen import (
     download_manager,
     format_model_label,
     generate_image,
+    get_available_model_keys,
+    get_engine_label,
+    get_hardware_profile,
     get_model_disk_info,
+    get_photo_first_keyframe_model_key,
     get_system_telemetry,
     is_model_cached,
 )
@@ -36,6 +40,8 @@ from local_video_gen import (
     VIDEO_MODEL_SPECS,
     VIDEO_SCHEDULERS,
     format_video_model_label,
+    get_available_video_model_keys,
+    get_video_engine_label,
     get_video_model_disk_info,
     plan_video_segments,
     video_download_manager,
@@ -403,7 +409,7 @@ def _format_result_caption(result, item_index: int | None = None) -> str:
     precision = (
         f"{result.quantize}-bit MLX (Native FP16)"
         if result.quantize is not None
-        else "FP16 MPS"
+        else get_engine_label(result.model_key)
     )
     face_part = ""
     face_seeds = getattr(result, "face_seeds", None) or []
@@ -653,21 +659,37 @@ def _send_image_to_t2v(img_bytes: bytes, name: str) -> None:
 def _render_system_monitor() -> None:
     tel = get_system_telemetry()
     ram_frac = min(1.0, max(0.0, tel["ram_percent"] / 100.0))
+    device_label = html.escape(str(tel.get("device_label") or "LOCAL DEVICE"))
+    memory_label = str(tel.get("memory_label") or "Memory")
+    vram_line = ""
+    if tel.get("vram_used_gb") is not None and tel.get("vram_total_gb"):
+        vram_line = (
+            f" &nbsp;·&nbsp; VRAM {tel['vram_used_gb']:.1f} / {tel['vram_total_gb']:.1f} GB"
+        )
     st.markdown(
         f"""
         <div class="studio-card">
           <div style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:0.72rem; color:#8E929B; letter-spacing:0.06em;">
-            APPLE M2 MAX · 38-CORE GPU
+            {device_label}
           </div>
           <div style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:0.83rem; color:#EAEAEF; margin-top:4px; font-variant-numeric: tabular-nums;">
-            RAM {tel['ram_used_gb']:.1f} / {tel['ram_total_gb']:.1f} GB ({tel['ram_percent']:.0f}%) &nbsp;·&nbsp; CPU {tel['cpu_percent']:.0f}%
+            RAM {tel['ram_used_gb']:.1f} / {tel['ram_total_gb']:.1f} GB ({tel['ram_percent']:.0f}%){vram_line} &nbsp;·&nbsp; CPU {tel['cpu_percent']:.0f}%
           </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
-    st.progress(ram_frac, text=f"Unified Memory {tel['ram_percent']:.0f}% used")
-    st.caption("Inference runs on Metal GPU cores (CPU stays low ~10–15%).")
+    st.progress(ram_frac, text=f"{memory_label} {tel['ram_percent']:.0f}% used")
+    if tel.get("vram_percent") is not None:
+        vram_frac = min(1.0, max(0.0, float(tel["vram_percent"]) / 100.0))
+        st.progress(vram_frac, text=f"GPU VRAM {tel['vram_percent']:.0f}% used")
+    accel = tel.get("accelerator")
+    if accel in {"mlx", "mps"}:
+        st.caption("Inference runs on Apple Metal GPU cores (CPU stays low ~10–15%).")
+    elif accel == "cuda":
+        st.caption("Inference runs on your NVIDIA CUDA GPU with automatic VRAM management.")
+    else:
+        st.caption("Running on CPU — install CUDA PyTorch on an NVIDIA GPU for fast generation.")
 
 
 def _render_download_status_card(
@@ -779,9 +801,13 @@ def _render_sidebar() -> tuple[str, int | None, str, int]:
         st.header("Inspector")
         _render_system_monitor()
 
+        available_models = get_available_model_keys()
+        if st.session_state.get("sidebar_model_key") not in available_models:
+            st.session_state["sidebar_model_key"] = available_models[0]
+
         model_key = st.selectbox(
             "Model",
-            options=list(MODEL_SPECS.keys()),
+            options=available_models,
             format_func=format_model_label,
             key="sidebar_model_key",
         )
@@ -796,7 +822,7 @@ def _render_sidebar() -> tuple[str, int | None, str, int]:
         if spec["backend"] == "mflux":
             if spec.get("prequantized"):
                 quantize = int(spec["quantize_bits"])
-                st.info("4-bit Pre-Quantized · Native M2 FP16 MLX + Wired GPU")
+                st.info("4-bit Pre-Quantized · Native Apple Silicon MLX")
             else:
                 quantize = st.selectbox(
                     "Quantization",
@@ -806,13 +832,14 @@ def _render_sidebar() -> tuple[str, int | None, str, int]:
                     key="sidebar_quantize",
                 )
         else:
-            st.info("FP16 Full-Width SDPA · Apple MPS (38-Core GPU)")
-            scheduler_key = st.selectbox(
-                "Sampler / Scheduler",
-                options=list(DIFFUSERS_SCHEDULERS.keys()),
-                format_func=lambda k: DIFFUSERS_SCHEDULERS[k],
-                key="sidebar_scheduler",
-            )
+            st.info(f"PyTorch Diffusers · {get_engine_label(model_key)}")
+            if spec.get("supports_scheduler_switch", True):
+                scheduler_key = st.selectbox(
+                    "Sampler / Scheduler",
+                    options=list(DIFFUSERS_SCHEDULERS.keys()),
+                    format_func=lambda k: DIFFUSERS_SCHEDULERS[k],
+                    key="sidebar_scheduler",
+                )
 
         batch_size = int(
             st.selectbox(
@@ -832,7 +859,7 @@ def _render_sidebar() -> tuple[str, int | None, str, int]:
             st.toast("Model unloaded and GPU cache cleared.")
 
         with st.expander("Model Storage Overview"):
-            for k in MODEL_SPECS:
+            for k in available_models:
                 st.caption(format_model_label(k))
 
         st.divider()
@@ -868,7 +895,7 @@ def _render_generation_controls(
             value=int(spec["default_steps"]),
             key=f"{prefix}_steps_{model_key}",
         )
-    if model_key == "z-image-turbo-4bit" and int(steps) > 11:
+    if model_key in {"z-image-turbo-4bit", "z-image-turbo-diffusers"} and int(steps) > 11:
         st.caption(
             "Tip: Z-Image Turbo is distilled for **8–10 steps** (9 is optimal for sharpest prompt accuracy)."
         )
@@ -1066,7 +1093,9 @@ def _run_generation_with_progress(
     generate_fn,
     preview_container=None,
 ) -> tuple[object | None, str | None]:
-    progress_bar = st.progress(0.0, text="Loading model into 25 GB wired Metal GPU memory...")
+    hw = get_hardware_profile()
+    hw_short = hw.get("device_label") or "local device"
+    progress_bar = st.progress(0.0, text=f"Loading model on {hw_short}...")
     status_text = st.empty()
     streamed_items: list[tuple[Path, bytes]] = []
 
@@ -1077,7 +1106,7 @@ def _run_generation_with_progress(
             frac,
             text=f"Step {step}/{total} · {elapsed:.1f}s ({speed:.2f} it/s)",
         )
-        status_text.caption(f"Running on Apple M2 Max 38-core GPU — step {step} of {total}")
+        status_text.caption(f"Running on {hw_short} — step {step} of {total}")
 
     def on_image(idx: int, total_imgs: int, out_path: Path, img_bytes: bytes) -> None:
         if preview_container is None or total_imgs <= 1:
@@ -1707,7 +1736,7 @@ def _render_video_progress_live() -> None:
         text=f"{vj.stage} · Step {vj.step}/{vj.total_steps} ({vj.percent:.0f}%) · {vj.elapsed_seconds:.0f}s",
     )
     st.caption(
-        f"Generating {vj.width}x{vj.height} · {vj.num_frames} frames @ 24fps on Apple M2 Max MLX..."
+        f"Generating {vj.width}x{vj.height} · {vj.num_frames} frames ({get_video_engine_label(vj.model_key)})..."
     )
     if st.button("Cancel Video Generation", width="stretch", key="t2v_cancel_btn"):
         video_job_manager.cancel()
@@ -1831,7 +1860,9 @@ def _render_t2v_page() -> None:
     col_left, col_right = st.columns([3, 2], gap="large")
 
     with col_left:
-        video_model_keys = list(VIDEO_MODEL_SPECS.keys())
+        video_model_keys = get_available_video_model_keys()
+        if st.session_state.get("t2v_model_key") not in video_model_keys:
+            st.session_state["t2v_model_key"] = video_model_keys[0]
         video_model_key = st.selectbox(
             "Video Model",
             options=video_model_keys,
@@ -1950,17 +1981,19 @@ def _render_t2v_page() -> None:
                         source_bytes = _to_png_bytes(uploaded.getvalue())
                         st.image(source_bytes, caption=uploaded.name, width=240)
 
-        z_image_ready = is_model_cached("z-image-turbo-4bit")
+        kf_model_key = get_photo_first_keyframe_model_key()
+        kf_model_label = MODEL_SPECS[kf_model_key]["label"]
+        z_image_ready = is_model_cached(kf_model_key)
         photo_first = False
         if not use_ref:
             photo_first = st.checkbox(
-                "Photo-First Ultra-Realism (generate crisp ~1 MP Z-Image starting frame → animate with Wan 2.2)",
+                f"Photo-First Ultra-Realism (generate crisp starting frame with {kf_model_label} → animate with Wan 2.2)",
                 value=z_image_ready,
                 disabled=(not z_image_ready),
                 key="t2v_photo_first",
             )
             if not z_image_ready:
-                st.caption("Download Z-Image Turbo 4-bit in the sidebar to enable automatic Photo-First mode.")
+                st.caption(f"Download {kf_model_label} in the sidebar to enable automatic Photo-First mode.")
 
         cinema_finish = st.checkbox(
             "Cinema Finishing Pass (filmic highlight roll-off, anti-drift exposure lock, micro-detail sharpening & 35mm film grain)",
@@ -2383,9 +2416,10 @@ def main() -> None:
 
     current_page = st.session_state.get("active_page", "Text-to-Image")
     if current_page in {"Text-to-Video", "Video Gallery"}:
+        avail_v = get_available_video_model_keys()
         v_key = st.session_state.get("t2v_model_key")
         if v_key not in VIDEO_MODEL_SPECS:
-            v_key = next(iter(VIDEO_MODEL_SPECS))
+            v_key = avail_v[0]
         v_info = get_video_model_disk_info(v_key)
         dot_cls = (
             "status-dot status-dot-green"
@@ -2397,7 +2431,7 @@ def main() -> None:
             if v_info["cached"]
             else v_info["status"].capitalize()
         )
-        engine_label = "Apple MLX · 24fps"
+        engine_label = get_video_engine_label(v_key)
         model_label = html.escape(VIDEO_MODEL_SPECS[v_key]["label"])
     else:
         info = get_model_disk_info(model_key)
@@ -2411,11 +2445,7 @@ def main() -> None:
             if info["cached"]
             else info["status"].capitalize()
         )
-        engine_label = (
-            "Native M2 FP16 MLX"
-            if MODEL_SPECS[model_key]["backend"] == "mflux"
-            else "FP16 MPS"
-        )
+        engine_label = get_engine_label(model_key)
         model_label = html.escape(MODEL_SPECS[model_key]["label"])
 
     st.markdown(

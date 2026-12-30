@@ -1,6 +1,6 @@
-"""Standalone subprocess worker for Wan 2.2 MLX video generation.
+"""Standalone subprocess worker for Wan 2.2 video generation (Apple MLX & PyTorch Diffusers).
 
-Runs in an isolated process so all model weights and Metal caches are released
+Runs in an isolated process so all model weights and GPU caches (Metal / CUDA) are released
 cleanly when generation finishes or is cancelled, emitting JSON status lines
 prefixed with STATUS:, PROGRESS:, DONE:, or ERROR:.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 import builtins
 import gc
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -118,7 +119,7 @@ def _load_t5_encoder_bf16(model_path: Path, config: Any) -> Any:
 
 
 def _run_keyframe_cli(kf_spec_path: Path) -> int:
-    """Generates a single Z-Image Turbo PNG in an isolated short-lived subprocess."""
+    """Generates a single Stage-1 keyframe PNG in an isolated short-lived subprocess."""
     kf_spec = json.loads(kf_spec_path.read_text(encoding="utf-8"))
     out_png = Path(kf_spec["output_path"])
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -126,9 +127,10 @@ def _run_keyframe_cli(kf_spec_path: Path) -> int:
     try:
         from local_image_gen import generate_image
 
+        kf_model_key = str(kf_spec.get("model_key") or "z-image-turbo-4bit")
         result = generate_image(
             prompt=str(kf_spec["prompt"]),
-            model_key="z-image-turbo-4bit",
+            model_key=kf_model_key,
             width=int(kf_spec["width"]),
             height=int(kf_spec["height"]),
             steps=int(kf_spec.get("steps") or 9),
@@ -137,7 +139,7 @@ def _run_keyframe_cli(kf_spec_path: Path) -> int:
             output_dir=tmp_out_dir,
         )
         if not result.images:
-            raise RuntimeError("Z-Image keyframe generation returned no image.")
+            raise RuntimeError("Keyframe generation returned no image.")
         out_png.write_bytes(result.images[0][1])
         return 0
     finally:
@@ -145,15 +147,16 @@ def _run_keyframe_cli(kf_spec_path: Path) -> int:
 
 
 def _generate_photo_first_keyframe(spec: dict[str, Any], dest_png: Path) -> Path:
-    """Runs Z-Image Turbo in a fresh subprocess so 100% of its Metal RAM is freed before Wan 2.2."""
+    """Runs Stage-1 keyframe generation in a fresh subprocess so 100% of GPU RAM is freed before Wan 2.2."""
     kf_w = int(spec.get("keyframe_width") or spec["width"])
     kf_h = int(spec.get("keyframe_height") or spec["height"])
+    kf_model_key = str(spec.get("keyframe_model_key") or "z-image-turbo-4bit")
     _emit(
         "STATUS",
         {
             "stage": (
                 f"Stage 1/2 · Generating photorealistic starting frame "
-                f"(Z-Image Turbo {kf_w}x{kf_h})..."
+                f"({kf_model_key} {kf_w}x{kf_h})..."
             )
         },
     )
@@ -162,6 +165,7 @@ def _generate_photo_first_keyframe(spec: dict[str, Any], dest_png: Path) -> Path
     kf_spec_path.write_text(
         json.dumps(
             {
+                "model_key": kf_model_key,
                 "prompt": str(spec.get("keyframe_prompt") or spec["prompt"]),
                 "width": kf_w,
                 "height": kf_h,
@@ -173,10 +177,16 @@ def _generate_photo_first_keyframe(spec: dict[str, Any], dest_png: Path) -> Path
         ),
         encoding="utf-8",
     )
+    kf_env = dict(os.environ)
+    kf_env["PYTHONUTF8"] = "1"
+    kf_env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "--keyframe", str(kf_spec_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=kf_env,
     )
     kf_spec_path.unlink(missing_ok=True)
     if proc.returncode != 0 or not dest_png.is_file() or dest_png.stat().st_size == 0:
@@ -185,7 +195,265 @@ def _generate_photo_first_keyframe(spec: dict[str, Any], dest_png: Path) -> Path
     return dest_png
 
 
+def _normalize_diffusers_frames(raw_frames: Any) -> np.ndarray:
+    """Converts Diffusers WanPipelineOutput frames into uint8 (T, H, W, 3) RGB numpy array."""
+    if isinstance(raw_frames, (list, tuple)) and raw_frames and isinstance(raw_frames[0], Image.Image):
+        return np.stack([np.asarray(im.convert("RGB"), dtype=np.uint8) for im in raw_frames], axis=0)
+    arr = np.asarray(raw_frames)
+    if arr.ndim == 5:
+        arr = arr[0]
+    if arr.ndim == 3:
+        arr = arr[None, ...]
+    if np.issubdtype(arr.dtype, np.floating):
+        arr = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+    else:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    return arr
+
+
+def _run_diffusers_wan(spec: dict[str, Any], start_time: float) -> Path:
+    """Runs Wan 2.2 TI2V-5B via PyTorch Diffusers (Windows/Linux CUDA or CPU)."""
+    import torch
+    from diffusers import (
+        FlowMatchEulerDiscreteScheduler,
+        UniPCMultistepScheduler,
+        WanImageToVideoPipeline,
+        WanPipeline,
+    )
+
+    device = (
+        "cuda"
+        if torch.cuda.is_available()
+        else (
+            "mps"
+            if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+            else "cpu"
+        )
+    )
+    use_cuda = device == "cuda"
+    dtype = (
+        torch.bfloat16
+        if (use_cuda and torch.cuda.is_bf16_supported())
+        else (torch.float16 if device in {"cuda", "mps"} else torch.float32)
+    )
+    vram_gb = 0.0
+    if use_cuda:
+        try:
+            vram_gb = float(torch.cuda.get_device_properties(0).total_memory) / (1024**3)
+        except Exception:
+            vram_gb = 0.0
+
+    raw_segments = spec.get("segments") or [int(spec["num_frames"])]
+    segments = [int(s) for s in raw_segments]
+    fps = int(spec.get("fps") or 24)
+    trim_first = int(spec.get("trim_first_frames") or 0)
+    clip_steps = max(1, int(spec.get("steps") or 24))
+    seg_count = max(1, len(segments))
+    global_total = max(1, seg_count * clip_steps)
+
+    output_path = Path(spec["output_path"])
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    base_seed = int(spec["seed"])
+    scheduler_name = str(spec.get("scheduler") or "unipc")
+    width = int(spec["width"])
+    height = int(spec["height"])
+    guide_scale = float(spec["guide_scale"])
+    flow_shift = float(spec.get("shift") or 5.0)
+    cinema_finish = bool(spec.get("cinema_finish", True))
+    initial_image: str | None = spec.get("image_path")
+    use_photo_first = bool(spec.get("photo_first")) and initial_image is None
+    target_frames = int(spec.get("num_frames") or sum(segments))
+
+    work_dir: Path | None = None
+    try:
+        if len(segments) > 1 or use_photo_first:
+            work_dir = Path(tempfile.mkdtemp(prefix="wan_diffusers_"))
+
+        if use_photo_first and work_dir is not None:
+            keyframe_png = _generate_photo_first_keyframe(
+                spec, work_dir / "photo_first_keyframe.png"
+            )
+            initial_image = str(keyframe_png)
+            trim_first = 0
+
+        _emit("STATUS", {"stage": f"Loading Wan 2.2 Diffusers pipeline ({device.upper()})..."})
+        model_dir = str(spec["model_dir"])
+        start_with_i2v = initial_image is not None
+        pipe_cls: Any = WanImageToVideoPipeline if start_with_i2v else WanPipeline
+
+        try:
+            pipe = pipe_cls.from_pretrained(model_dir, dtype=dtype, local_files_only=True)
+        except TypeError:
+            pipe = pipe_cls.from_pretrained(model_dir, torch_dtype=dtype, local_files_only=True)
+        except OSError:
+            try:
+                pipe = pipe_cls.from_pretrained(model_dir, dtype=dtype)
+            except TypeError:
+                pipe = pipe_cls.from_pretrained(model_dir, torch_dtype=dtype)
+
+        def _configure_pipe(p: Any) -> Any:
+            p.set_progress_bar_config(disable=True)
+            base_cfg = dict(getattr(getattr(p, "scheduler", None), "config", {}) or {})
+            try:
+                if scheduler_name == "euler":
+                    p.scheduler = FlowMatchEulerDiscreteScheduler.from_config(
+                        base_cfg, shift=flow_shift
+                    )
+                else:
+                    p.scheduler = UniPCMultistepScheduler.from_config(
+                        base_cfg, flow_shift=flow_shift
+                    )
+            except Exception:
+                pass
+            vae = getattr(p, "vae", None)
+            if vae is not None:
+                if hasattr(vae, "enable_tiling"):
+                    vae.enable_tiling()
+                if hasattr(vae, "enable_slicing"):
+                    vae.enable_slicing()
+            if use_cuda:
+                if vram_gb >= 26.0:
+                    p = p.to("cuda")
+                elif 0.0 < vram_gb <= 10.5 and hasattr(p, "enable_sequential_cpu_offload"):
+                    p.enable_sequential_cpu_offload()
+                elif hasattr(p, "enable_model_cpu_offload"):
+                    p.enable_model_cpu_offload()
+                else:
+                    p = p.to("cuda")
+            else:
+                p = p.to(device)
+            return p
+
+        pipe = _configure_pipe(pipe)
+        i2v_pipe: Any = pipe if start_with_i2v else None
+
+        carry_image: str | None = initial_image
+        first_anchor_rgb: np.ndarray | None = None
+        all_rgb_frames: list[np.ndarray] = []
+
+        for seg_idx, seg_frames in enumerate(segments):
+            action = "Generating" if seg_idx == 0 else "Chaining from previous frame"
+            stage_prefix = (
+                f"Clip {seg_idx + 1}/{seg_count} · {action} ({seg_frames} frames)..."
+                if seg_count > 1
+                else f"Denoising ({seg_frames} frames)..."
+            )
+            _emit("STATUS", {"stage": stage_prefix})
+
+            if carry_image is not None:
+                if i2v_pipe is None:
+                    i2v_pipe = WanImageToVideoPipeline.from_pipe(pipe)
+                    i2v_pipe.set_progress_bar_config(disable=True)
+                active_pipe = i2v_pipe
+            else:
+                active_pipe = pipe
+
+            seg_prompt = (
+                spec["prompt"]
+                if seg_idx == 0
+                else (spec.get("continuation_prompt") or spec["prompt"])
+            )
+            gen = torch.Generator(device="cpu").manual_seed(base_seed + seg_idx)
+
+            def _on_step(
+                _p: Any,
+                step_idx: int,
+                _timestep: Any,
+                cb_kwargs: dict[str, Any],
+                _s_idx: int = seg_idx,
+                _label: str = stage_prefix,
+            ) -> dict[str, Any]:
+                global_cur = min(global_total, _s_idx * clip_steps + step_idx + 1)
+                _emit(
+                    "PROGRESS",
+                    {
+                        "step": global_cur,
+                        "total": global_total,
+                        "percent": round(min(100.0, (global_cur / global_total) * 100.0), 1),
+                        "elapsed_s": round(time.perf_counter() - start_time, 1),
+                        "stage": _label,
+                    },
+                )
+                return cb_kwargs
+
+            call_kwargs: dict[str, Any] = {
+                "prompt": seg_prompt,
+                "negative_prompt": spec.get("negative_prompt"),
+                "width": width,
+                "height": height,
+                "num_frames": seg_frames,
+                "num_inference_steps": clip_steps,
+                "guidance_scale": guide_scale,
+                "generator": gen,
+                "output_type": "np",
+                "callback_on_step_end": _on_step,
+            }
+            if carry_image is not None:
+                with Image.open(carry_image) as im:
+                    call_kwargs["image"] = im.convert("RGB").resize(
+                        (width, height), Image.Resampling.LANCZOS
+                    )
+
+            with torch.inference_mode():
+                out = active_pipe(**call_kwargs)
+            raw_out = getattr(out, "frames", None)
+            if raw_out is None:
+                raw_out = out[0] if isinstance(out, (list, tuple)) else out
+            seg_arr = _normalize_diffusers_frames(raw_out)
+            if seg_arr.shape[0] == 0:
+                raise RuntimeError(f"Segment {seg_idx + 1} produced no frames.")
+
+            if seg_idx == 0 and carry_image is None and trim_first > 0 and seg_arr.shape[0] > trim_first:
+                seg_arr = seg_arr[trim_first:]
+
+            seg_rgb = [seg_arr[i] for i in range(seg_arr.shape[0])]
+            if first_anchor_rgb is None:
+                first_anchor_rgb = seg_rgb[0].copy()
+
+            if seg_idx + 1 < seg_count and work_dir is not None:
+                carry_png = work_dir / f"carry_{seg_idx:02d}.png"
+                carry_frame = (
+                    stabilize_frame_to_anchor(seg_rgb[-1], first_anchor_rgb)
+                    if cinema_finish
+                    else seg_rgb[-1]
+                )
+                _write_png_frame(carry_frame, carry_png)
+                carry_image = str(carry_png)
+
+            if seg_idx == 0 or len(seg_rgb) <= 1:
+                all_rgb_frames.extend(seg_rgb)
+            else:
+                all_rgb_frames.extend(seg_rgb[1:])
+
+            gc.collect()
+            if use_cuda:
+                torch.cuda.empty_cache()
+
+        if len(all_rgb_frames) > target_frames:
+            all_rgb_frames = all_rgb_frames[:target_frames]
+
+        _emit("STATUS", {"stage": "Applying cinema finish & saving MP4..."})
+        stacked = np.stack(all_rgb_frames, axis=0)
+        if cinema_finish:
+            stacked = apply_cinema_finish(
+                stacked,
+                anchor_rgb=first_anchor_rgb if seg_count > 1 else None,
+                seed=base_seed,
+            )
+        _save_mp4_hq(stacked, output_path, fps=fps)
+        return output_path
+    finally:
+        if work_dir is not None:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     args = sys.argv[1:] if argv is None else argv
     if len(args) == 2 and args[0] == "--keyframe":
         return _run_keyframe_cli(Path(args[1]))
@@ -201,6 +469,18 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     start_time = time.perf_counter()
+    if str(spec.get("backend") or "mlx-video") == "diffusers-wan":
+        try:
+            output_path = _run_diffusers_wan(spec, start_time)
+            if not output_path.is_file() or output_path.stat().st_size == 0:
+                raise RuntimeError(f"Video output was not created at {output_path}.")
+            elapsed_s = round(time.perf_counter() - start_time, 2)
+            _emit("DONE", {"path": str(output_path), "elapsed_s": elapsed_s})
+            return 0
+        except Exception as exc:
+            _emit("ERROR", {"message": str(exc)})
+            return 1
+
     stage_state = {"stage": "Initializing Wan 2.2 MLX runtime..."}
     _emit("STATUS", {"stage": stage_state["stage"]})
 

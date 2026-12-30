@@ -710,3 +710,97 @@ def test_enhance_video_prompts_strips_clip_weight_syntax() -> None:
     )
     assert pos == "A young woman in red silk dress, golden hour"
     assert neg == "blurry face, jitter"
+
+
+def test_windows_diffusers_wan_video_caching_and_worker(tmp_path: Path) -> None:
+    with patch("local_video_gen.is_mlx_video_supported", return_value=False):
+        assert local_video_gen.get_available_video_model_keys() == ["wan2.2-ti2v-5b-diffusers"]
+
+    # Diffusers repo uses model_index.json + safetensors
+    model_root = tmp_path / "models--Wan-AI--Wan2.2-TI2V-5B-Diffusers"
+    snap = model_root / "snapshots" / "rev1"
+    (snap / "transformer").mkdir(parents=True)
+    (snap / "model_index.json").write_text("{}", encoding="utf-8")
+    (snap / "transformer" / "diffusion_pytorch_model.safetensors").write_bytes(b"123")
+    assert (
+        local_video_gen.is_video_model_cached("wan2.2-ti2v-5b-diffusers", cache_dir=tmp_path)
+        is True
+    )
+
+    # End-to-end video_worker execution on Windows Diffusers Wan 2.2 backend (2-clip chain)
+    out_mp4 = tmp_path / "wan_win_chain.mp4"
+    spec_path = tmp_path / "wan_win_spec.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "backend": "diffusers-wan",
+                "model_dir": str(snap),
+                "prompt": "A serene coastal sunrise with gentle waves",
+                "continuation_prompt": "A serene coastal sunrise. Seamless continuous continuation.",
+                "negative_prompt": "static, overexposed",
+                "image_path": None,
+                "width": 256,
+                "height": 256,
+                "num_frames": 17,
+                "segments": [9, 9],
+                "trim_first_frames": 0,
+                "fps": 24,
+                "steps": 2,
+                "guide_scale": 4.0,
+                "shift": 5.0,
+                "cinema_finish": True,
+                "photo_first": False,
+                "seed": 42,
+                "scheduler": "unipc",
+                "output_path": str(out_mp4),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    calls: list[dict[str, object]] = []
+
+    class FakeWanPipe:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.scheduler = types.SimpleNamespace(config={})
+            self.vae = types.SimpleNamespace(
+                enable_tiling=lambda: None,
+                enable_slicing=lambda: None,
+            )
+
+        def set_progress_bar_config(self, **_kwargs):
+            return None
+
+        def to(self, _device):
+            return self
+
+        def __call__(self, **kwargs):
+            calls.append({"tag": self.tag, "has_image": "image" in kwargs, "prompt": kwargs["prompt"]})
+            cb = kwargs.get("callback_on_step_end")
+            if cb:
+                for step_i in range(int(kwargs["num_inference_steps"])):
+                    cb(self, step_i, 100, {"latents": None})
+            n_f = int(kwargs["num_frames"])
+            frames = np.full((1, n_f, 256, 256, 3), 0.5, dtype=np.float32)
+            return types.SimpleNamespace(frames=frames)
+
+    fake_t2v = FakeWanPipe("t2v")
+    fake_i2v = FakeWanPipe("i2v")
+    emitted: list[tuple[str, dict]] = []
+
+    with (
+        patch("diffusers.WanPipeline.from_pretrained", return_value=fake_t2v),
+        patch("diffusers.WanImageToVideoPipeline.from_pipe", return_value=fake_i2v),
+        patch.object(video_worker, "_emit", side_effect=lambda p, d: emitted.append((p, d))),
+    ):
+        rc = video_worker.main([str(spec_path)])
+
+    assert rc == 0
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 0
+    assert len(calls) == 2
+    assert calls[0]["tag"] == "t2v" and calls[0]["has_image"] is False
+    assert calls[1]["tag"] == "i2v" and calls[1]["has_image"] is True
+    assert "Seamless continuous continuation" in str(calls[1]["prompt"])
+    assert any(p == "PROGRESS" for p, _ in emitted)
+    assert any(p == "DONE" for p, _ in emitted)

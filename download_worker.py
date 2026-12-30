@@ -20,10 +20,17 @@ def get_repo_cached_bytes(repo_id: str, cache_dir: Path | None = None) -> int:
     """Sums completed blob sizes for a Hugging Face repository."""
     if not repo_id or "/" not in repo_id:
         return 0
-    hub_dir = cache_dir or (
-        Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
-        / "hub"
-    )
+    if cache_dir is not None:
+        hub_dir = cache_dir
+    else:
+        hub_override = os.environ.get("HF_HUB_CACHE", "").strip()
+        if hub_override:
+            hub_dir = Path(hub_override)
+        else:
+            hub_dir = (
+                Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
+                / "hub"
+            )
     blobs_dir = hub_dir / f"models--{repo_id.replace('/', '--')}" / "blobs"
     if not blobs_dir.is_dir():
         return 0
@@ -204,6 +211,12 @@ def _emit(prefix: str, payload: dict[str, Any]) -> None:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     if len(sys.argv) < 3:
         _emit("ERROR", {"message": "Usage: download_worker.py <repo_id> <fallback_bytes>"})
         return 2
@@ -217,8 +230,10 @@ def main() -> int:
         stop_event.set()
         raise SystemExit(0)
 
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_signal)
+    if hasattr(signal, "SIGINT"):
+        signal.signal(signal.SIGINT, _handle_signal)
 
     total_bytes = _fetch_total_bytes(repo_id, fallback_bytes)
     initial_cached = min(total_bytes, get_repo_cached_bytes(repo_id))

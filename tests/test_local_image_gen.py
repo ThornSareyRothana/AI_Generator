@@ -152,15 +152,23 @@ def test_format_model_label_reflects_true_states() -> None:
 
 def test_get_system_telemetry_returns_valid_fields() -> None:
     tel = local_image_gen.get_system_telemetry()
-    assert set(tel.keys()) == {
+    assert {
         "cpu_percent",
         "ram_used_gb",
         "ram_total_gb",
         "ram_percent",
         "low_power_mode",
-    }
+        "os",
+        "accelerator",
+        "device_label",
+        "memory_label",
+        "vram_used_gb",
+        "vram_total_gb",
+        "vram_percent",
+    }.issubset(set(tel.keys()))
     assert isinstance(tel["low_power_mode"], bool)
     assert tel["ram_total_gb"] > 0
+    assert tel["device_label"]
 
 
 def test_download_tracker_does_not_double_count_xet_bars() -> None:
@@ -863,3 +871,95 @@ def test_encode_sd15_weighted_prompt_scales_embeddings_and_strips_for_mflux(tmp_
             output_dir=tmp_path,
         )
     assert seen_mflux_prompts == ["portrait, red silk hanfu"]
+
+
+def test_windows_platform_models_telemetry_and_diffusers_zimage_flux(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(local_image_gen, "_HARDWARE_PROFILE_CACHE", None)
+    with (
+        patch("local_image_gen.is_mlx_supported", return_value=False),
+        patch.object(local_image_gen.sys, "platform", "win32"),
+    ):
+        avail = local_image_gen.get_available_model_keys()
+        assert avail == ["dreamshaper-8", "z-image-turbo-diffusers", "flux-schnell-diffusers"]
+
+        with patch("subprocess.run") as mock_sub:
+            tel = local_image_gen.get_system_telemetry()
+            # Must never invoke macOS pmset on Windows
+            assert all(
+                (call.args[0][0] if call.args else "") != "pmset"
+                for call in mock_sub.call_args_list
+            )
+            assert tel["os"] == "windows"
+            assert tel["memory_label"] == "System RAM"
+            assert tel["low_power_mode"] is False
+
+        with pytest.raises(RuntimeError, match="Apple Silicon MLX"):
+            local_image_gen._instantiate_model("z-image-turbo-4bit", 4)
+
+    monkeypatch.setattr(local_image_gen, "_HARDWARE_PROFILE_CACHE", None)
+
+    # End-to-end Diffusers Z-Image Turbo T2I + I2I + FLUX Schnell T2I
+    pil_out = Image.new("RGB", (512, 512), color=(110, 180, 130))
+    captured: list[dict[str, object]] = []
+
+    def fake_pipe(**kwargs):
+        captured.append(dict(kwargs))
+        cb = kwargs.get("callback_on_step_end")
+        if cb:
+            cb(None, 0, 100, {"latents": None})
+        return pytypes.SimpleNamespace(images=[pil_out])
+
+    mock_z = MagicMock(side_effect=fake_pipe)
+    with patch("local_image_gen._instantiate_model", return_value=mock_z):
+        res_z = local_image_gen.generate_image(
+            prompt="portrait of woman, (red silk hanfu:1.3)",
+            model_key="z-image-turbo-diffusers",
+            width=512,
+            height=512,
+            steps=4,
+            seed=7,
+            face_variety="off",
+            output_dir=tmp_path,
+        )
+    assert res_z.path.exists()
+    # Weight syntax stripped for Qwen3 / Z-Image Diffusers
+    assert captured[-1]["prompt"] == "portrait of woman, red silk hanfu"
+    assert captured[-1]["guidance_scale"] == 0.0
+    assert "negative_prompt" not in captured[-1]
+
+    mock_z_i2i = MagicMock(side_effect=fake_pipe)
+    with (
+        patch("local_image_gen._instantiate_model", return_value=mock_z),
+        patch("diffusers.ZImageImg2ImgPipeline.from_pipe", return_value=mock_z_i2i),
+    ):
+        res_zi2i = local_image_gen.generate_image(
+            prompt="watercolor remix",
+            model_key="z-image-turbo-diffusers",
+            width=512,
+            height=512,
+            steps=4,
+            seed=8,
+            source_image_bytes=_sample_png_bytes(),
+            image_strength=0.6,
+            output_dir=tmp_path,
+        )
+    assert res_zi2i.path.exists()
+    assert captured[-1]["width"] == 512 and captured[-1]["height"] == 512
+
+    mock_flux = MagicMock(side_effect=fake_pipe)
+    with patch("local_image_gen._instantiate_model", return_value=mock_flux):
+        res_f = local_image_gen.generate_image(
+            prompt="neon cyberpunk street",
+            model_key="flux-schnell-diffusers",
+            width=512,
+            height=512,
+            steps=4,
+            seed=9,
+            face_variety="off",
+            output_dir=tmp_path,
+        )
+    assert res_f.path.exists()
+    assert captured[-1]["prompt"] == "neon cyberpunk street"

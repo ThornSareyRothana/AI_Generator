@@ -1,4 +1,4 @@
-"""Local Apple Silicon image generation powered by mflux (MLX) and diffusers (MPS)."""
+"""Local cross-platform image generation powered by mflux (Apple MLX) and diffusers (CUDA / MPS / CPU)."""
 
 from __future__ import annotations
 
@@ -9,11 +9,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import gc
 import hashlib
+import importlib.util
 import io
 import json
 import math
 import os
 from pathlib import Path
+import platform
 import queue
 import random
 import re
@@ -36,9 +38,10 @@ from prompt_builder import (
     strip_prompt_weights,
 )
 
-# Ensure MPS fallback and disable artificial memory ceiling throttling on Unified Memory
-os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
-os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.0")
+# Ensure MPS fallback and disable artificial memory ceiling throttling on Apple Unified Memory
+if sys.platform == "darwin":
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+    os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.0")
 
 OUTPUT_IMAGES_DIR = Path("outputs/images")
 
@@ -81,12 +84,13 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
     },
     "dreamshaper-8": {
         "backend": "diffusers",
+        "diffusers_pipeline": "sd15",
         "repo_id": "Lykon/dreamshaper-8",
         "download_gb": 7.66,
         "label": "DreamShaper 8 FP16",
         "description": (
-            "Fast SD 1.5 photorealistic & artistic model running FP16 full-width SDPA "
-            "across all 38 M2 Max GPU cores. Supports Negative Prompts & CFG."
+            "Fast SD 1.5 photorealistic & artistic model running FP16 on CUDA / Apple MPS GPUs "
+            "(or CPU fallback). Supports Negative Prompts, CFG & weighted prompts."
         ),
         "default_steps": 18,
         "min_steps": 8,
@@ -95,6 +99,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "default_preset": "1:1 SD1.5 Native (512x512)",
         "supports_img2img": True,
         "supports_negative_prompt": True,
+        "supports_scheduler_switch": True,
     },
     "flux-schnell-4bit": {
         "backend": "mflux",
@@ -116,7 +121,197 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_img2img": True,
         "supports_negative_prompt": False,
     },
+    "z-image-turbo-diffusers": {
+        "backend": "diffusers",
+        "diffusers_pipeline": "z_image",
+        "repo_id": "Tongyi-MAI/Z-Image-Turbo",
+        "download_gb": 12.3,
+        "label": "Z-Image Turbo (CUDA / CPU)",
+        "description": (
+            "Photorealistic 6B DiT model via PyTorch Diffusers (BF16 on NVIDIA CUDA GPUs with "
+            "automatic CPU offload, or CPU fallback). Crisp 1024x1024 in 9 steps."
+        ),
+        "default_steps": 9,
+        "min_steps": 4,
+        "max_steps": 15,
+        "default_guidance": 0.0,
+        "default_preset": "1:1 Square (1024x1024)",
+        "supports_img2img": True,
+        "supports_negative_prompt": False,
+        "supports_scheduler_switch": False,
+    },
+    "flux-schnell-diffusers": {
+        "backend": "diffusers",
+        "diffusers_pipeline": "flux",
+        "repo_id": "black-forest-labs/FLUX.1-schnell",
+        "download_gb": 23.8,
+        "label": "FLUX.1 Schnell (CUDA / CPU)",
+        "description": (
+            "Black Forest Labs 12B FLUX.1 Schnell via PyTorch Diffusers (BF16 on NVIDIA CUDA GPUs "
+            "with automatic CPU offload). Fast 4-step generation."
+        ),
+        "default_steps": 4,
+        "min_steps": 1,
+        "max_steps": 8,
+        "default_guidance": 0.0,
+        "default_preset": "1:1 Square (1024x1024)",
+        "supports_img2img": True,
+        "supports_negative_prompt": False,
+        "supports_scheduler_switch": False,
+    },
 }
+
+
+def is_apple_silicon() -> bool:
+    """Returns True on macOS Apple Silicon (arm64)."""
+    return sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}
+
+
+def is_mlx_supported() -> bool:
+    """Returns True when running on Apple Silicon with mlx & mflux installed."""
+    return (
+        is_apple_silicon()
+        and importlib.util.find_spec("mlx") is not None
+        and importlib.util.find_spec("mflux") is not None
+    )
+
+
+def is_mlx_video_supported() -> bool:
+    """Returns True when running on Apple Silicon with mlx & mlx_video installed."""
+    return (
+        is_apple_silicon()
+        and importlib.util.find_spec("mlx") is not None
+        and importlib.util.find_spec("mlx_video") is not None
+    )
+
+
+def get_available_model_keys() -> list[str]:
+    """Returns image model keys supported on the current OS / accelerator."""
+    if is_mlx_supported():
+        return ["z-image-turbo-4bit", "dreamshaper-8", "flux-schnell-4bit"]
+    return ["dreamshaper-8", "z-image-turbo-diffusers", "flux-schnell-diffusers"]
+
+
+def get_photo_first_keyframe_model_key() -> str:
+    """Returns the best Stage-1 keyframe image model key for the current platform."""
+    if is_mlx_supported():
+        return "z-image-turbo-4bit"
+    if is_model_cached("z-image-turbo-diffusers"):
+        return "z-image-turbo-diffusers"
+    if is_model_cached("dreamshaper-8"):
+        return "dreamshaper-8"
+    return "z-image-turbo-diffusers"
+
+
+def detect_torch_device() -> str:
+    """Detects the best available PyTorch device ('cuda', 'mps', or 'cpu')."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda"
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+    except Exception:
+        pass
+    return "cpu"
+
+
+_HARDWARE_PROFILE_CACHE: dict[str, Any] | None = None
+
+
+def _detect_static_hardware() -> dict[str, Any]:
+    global _HARDWARE_PROFILE_CACHE
+    if _HARDWARE_PROFILE_CACHE is not None:
+        return dict(_HARDWARE_PROFILE_CACHE)
+
+    os_name = (
+        "macos"
+        if sys.platform == "darwin"
+        else ("windows" if sys.platform.startswith("win") else "linux")
+    )
+    mlx_ok = is_mlx_supported()
+    cuda_ok = False
+    mps_ok = False
+    gpu_name: str | None = None
+    vram_total_gb: float | None = None
+
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            cuda_ok = True
+            gpu_name = str(torch.cuda.get_device_name(0))
+            props = torch.cuda.get_device_properties(0)
+            vram_total_gb = round(float(props.total_memory) / (1024**3), 1)
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            mps_ok = True
+    except Exception:
+        pass
+
+    if os_name == "macos" and (mlx_ok or mps_ok):
+        chip = "APPLE SILICON"
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                chip = proc.stdout.strip().upper()
+        except Exception:
+            pass
+        device_label = f"{chip} · METAL GPU"
+        accelerator = "mlx" if mlx_ok else "mps"
+        memory_label = "Unified Memory"
+    elif cuda_ok:
+        vram_part = f" · {vram_total_gb:.0f} GB VRAM" if vram_total_gb else ""
+        device_label = f"{(gpu_name or 'NVIDIA GPU').upper()}{vram_part}"
+        accelerator = "cuda"
+        memory_label = "System RAM"
+    else:
+        os_tag = {"windows": "WINDOWS", "linux": "LINUX", "macos": "MACOS"}[os_name]
+        device_label = f"{os_tag} CPU · PYTORCH"
+        accelerator = "cpu"
+        memory_label = "System RAM"
+
+    profile = {
+        "os": os_name,
+        "accelerator": accelerator,
+        "device_label": device_label,
+        "gpu_name": gpu_name,
+        "vram_total_gb": vram_total_gb,
+        "memory_label": memory_label,
+        "mlx_available": mlx_ok,
+        "cuda_available": cuda_ok,
+        "mps_available": mps_ok,
+    }
+    _HARDWARE_PROFILE_CACHE = profile
+    return dict(profile)
+
+
+def get_hardware_profile() -> dict[str, Any]:
+    """Returns detected OS, GPU/accelerator label, and capabilities."""
+    return _detect_static_hardware()
+
+
+def get_engine_label(model_key: str) -> str:
+    """Returns a concise accelerator/precision label for UI badges and captions."""
+    spec = MODEL_SPECS.get(model_key) or {}
+    if spec.get("backend") == "mflux":
+        bits = spec.get("quantize_bits")
+        return f"{bits}-bit MLX (Native FP16)" if bits else "Apple MLX"
+
+    hw = get_hardware_profile()
+    pipe_kind = spec.get("diffusers_pipeline", "sd15")
+    if hw["cuda_available"]:
+        prec = "BF16" if pipe_kind in {"z_image", "flux"} else "FP16"
+        return f"{prec} CUDA (Diffusers)"
+    if hw["mps_available"]:
+        return "FP16 MPS"
+    return "FP32 CPU (Diffusers)"
 
 QUANTIZE_OPTIONS: list[int] = [4, 8]
 QUANTIZE_LABELS: dict[int, str] = {
@@ -774,12 +969,18 @@ class DownloadManager:
             self._jobs[model_key] = job
 
             worker_script = Path(__file__).resolve().parent / "download_worker.py"
+            worker_env = dict(os.environ)
+            worker_env["PYTHONUTF8"] = "1"
+            worker_env["PYTHONIOENCODING"] = "utf-8"
             proc = subprocess.Popen(
                 [sys.executable, str(worker_script), spec["repo_id"], str(fallback_bytes)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
+                env=worker_env,
             )
             self._procs[model_key] = proc
 
@@ -941,10 +1142,10 @@ def format_model_label(model_key: str) -> str:
 
 
 def get_system_telemetry() -> dict[str, Any]:
-    """Returns live CPU, unified RAM, and macOS Low Power Mode telemetry safely."""
+    """Returns live CPU, RAM, VRAM (CUDA), hardware label, and macOS Low Power telemetry safely."""
     cpu_pct = 0.0
     ram_used_gb = 0.0
-    ram_total_gb = 32.0
+    ram_total_gb = 16.0
     ram_pct = 0.0
 
     try:
@@ -958,22 +1159,41 @@ def get_system_telemetry() -> dict[str, Any]:
     except Exception:
         pass
 
+    hw = get_hardware_profile()
+
+    vram_used_gb: float | None = None
+    vram_total_gb: float | None = hw.get("vram_total_gb")
+    vram_pct: float | None = None
+    if hw.get("cuda_available"):
+        try:
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is None:
+                import torch as torch_mod
+            free_b, total_b = torch_mod.cuda.mem_get_info()
+            if total_b > 0:
+                vram_total_gb = round(total_b / (1024**3), 1)
+                vram_used_gb = round((total_b - free_b) / (1024**3), 1)
+                vram_pct = round(((total_b - free_b) / total_b) * 100.0, 1)
+        except Exception:
+            pass
+
     low_power = False
-    try:
-        proc = subprocess.run(
-            ["pmset", "-g"],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                if "lowpowermode" in line.lower() and line.strip().endswith("1"):
-                    low_power = True
-                    break
-    except Exception:
-        pass
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["pmset", "-g"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if "lowpowermode" in line.lower() and line.strip().endswith("1"):
+                        low_power = True
+                        break
+        except Exception:
+            pass
 
     return {
         "cpu_percent": round(cpu_pct, 1),
@@ -981,11 +1201,18 @@ def get_system_telemetry() -> dict[str, Any]:
         "ram_total_gb": round(ram_total_gb, 1),
         "ram_percent": round(ram_pct, 1),
         "low_power_mode": low_power,
+        "os": hw["os"],
+        "accelerator": hw["accelerator"],
+        "device_label": hw["device_label"],
+        "memory_label": hw["memory_label"],
+        "vram_used_gb": vram_used_gb,
+        "vram_total_gb": vram_total_gb,
+        "vram_percent": vram_pct,
     }
 
 
 def clear_model_cache() -> None:
-    """Releases the cached model and clears MLX / PyTorch MPS memory caches."""
+    """Releases the cached model and clears MLX / PyTorch CUDA & MPS memory caches."""
 
     def _clear_mlx() -> None:
         _MODEL_CACHE["key"] = None
@@ -1010,6 +1237,8 @@ def clear_model_cache() -> None:
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None:
         try:
+            if hasattr(torch_mod, "cuda") and torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
             if (
                 hasattr(torch_mod, "backends")
                 and hasattr(torch_mod.backends, "mps")
@@ -1264,68 +1493,154 @@ def _encode_sd15_weighted_prompt(
     return prompt_embeds, negative_prompt_embeds
 
 
-def _instantiate_diffusers_model(repo_id: str) -> Any:
-    """Loads cached Stable Diffusion weights in native FP16 on Apple MPS (full-width SDPA)."""
+def _load_diffusers_from_pretrained(
+    pipe_cls: Any,
+    repo_id: str,
+    *,
+    dtype: Any,
+    local_files_only: bool,
+    extra_kwargs: dict[str, Any] | None = None,
+) -> Any:
+    """Calls `pipe_cls.from_pretrained` safely across diffusers versions (`dtype` vs `torch_dtype`)."""
+    kwargs = dict(extra_kwargs or {})
+    kwargs["local_files_only"] = local_files_only
+    try:
+        return pipe_cls.from_pretrained(repo_id, dtype=dtype, **kwargs)
+    except TypeError:
+        return pipe_cls.from_pretrained(repo_id, torch_dtype=dtype, **kwargs)
+
+
+def _sync_torch_device(torch_mod: Any) -> None:
+    """Synchronizes active GPU device (CUDA or MPS) after inference."""
+    if hasattr(torch_mod, "cuda") and torch_mod.cuda.is_available():
+        torch_mod.cuda.synchronize()
+    elif (
+        hasattr(torch_mod, "backends")
+        and hasattr(torch_mod.backends, "mps")
+        and torch_mod.backends.mps.is_available()
+    ):
+        torch_mod.mps.synchronize()
+
+
+def _instantiate_diffusers_model(repo_id: str, pipeline_kind: str = "sd15") -> Any:
+    """Loads a Diffusers image pipeline tuned for CUDA (Windows/Linux), Apple MPS, or CPU."""
     import torch
-    from diffusers import StableDiffusionPipeline
 
-    use_mps = torch.backends.mps.is_available()
-    device = "mps" if use_mps else "cpu"
+    device = detect_torch_device()
+    use_cuda = device == "cuda"
+    use_mps = device == "mps"
+    vram_gb = 0.0
+    if use_cuda:
+        try:
+            vram_gb = float(torch.cuda.get_device_properties(0).total_memory) / (1024**3)
+        except Exception:
+            vram_gb = 0.0
 
-    common_kwargs: dict[str, Any] = {
-        "safety_checker": None,
-        "requires_safety_checker": False,
-    }
-    if use_mps:
-        common_kwargs["dtype"] = torch.float16
-        common_kwargs["variant"] = "fp16"
+    if pipeline_kind == "z_image":
+        from diffusers import ZImagePipeline
+
+        pipe_cls: Any = ZImagePipeline
+        dtype = (
+            torch.bfloat16
+            if (use_cuda and torch.cuda.is_bf16_supported())
+            else (torch.float16 if (use_cuda or use_mps) else torch.float32)
+        )
+        extra_kwargs: dict[str, Any] = {}
+    elif pipeline_kind == "flux":
+        from diffusers import FluxPipeline
+
+        pipe_cls = FluxPipeline
+        dtype = (
+            torch.bfloat16
+            if (use_cuda and torch.cuda.is_bf16_supported())
+            else (torch.float16 if (use_cuda or use_mps) else torch.float32)
+        )
+        extra_kwargs = {}
     else:
-        common_kwargs["dtype"] = torch.float32
+        from diffusers import StableDiffusionPipeline
+
+        pipe_cls = StableDiffusionPipeline
+        dtype = torch.float16 if (use_cuda or use_mps) else torch.float32
+        extra_kwargs = {
+            "safety_checker": None,
+            "requires_safety_checker": False,
+        }
+        if use_cuda or use_mps:
+            extra_kwargs["variant"] = "fp16"
 
     try:
-        pipe = StableDiffusionPipeline.from_pretrained(
-            repo_id,
-            local_files_only=True,
-            **common_kwargs,
+        pipe = _load_diffusers_from_pretrained(
+            pipe_cls, repo_id, dtype=dtype, local_files_only=True, extra_kwargs=extra_kwargs
         )
     except OSError:
         try:
-            pipe = StableDiffusionPipeline.from_pretrained(
-                repo_id,
-                local_files_only=False,
-                **common_kwargs,
+            pipe = _load_diffusers_from_pretrained(
+                pipe_cls, repo_id, dtype=dtype, local_files_only=False, extra_kwargs=extra_kwargs
             )
         except OSError:
-            fallback_kwargs = {
-                "dtype": torch.float32,
-                "safety_checker": None,
-                "requires_safety_checker": False,
-            }
-            pipe = StableDiffusionPipeline.from_pretrained(repo_id, **fallback_kwargs)
+            fallback_extra = {k: v for k, v in extra_kwargs.items() if k != "variant"}
+            pipe = _load_diffusers_from_pretrained(
+                pipe_cls,
+                repo_id,
+                dtype=torch.float32 if device == "cpu" else dtype,
+                local_files_only=False,
+                extra_kwargs=fallback_extra,
+            )
 
     pipe.set_progress_bar_config(disable=True)
-    pipe._base_scheduler_config = dict(pipe.scheduler.config)
-    _apply_scheduler(pipe, "dpmpp_karras")
-    pipe = pipe.to(device)
+    pipe._pipeline_kind = pipeline_kind
 
-    if use_mps:
-        with torch.inference_mode():
-            _ = pipe(
-                prompt="warmup",
-                width=512,
-                height=512,
-                num_inference_steps=1,
-            )
-            torch.mps.synchronize()
+    if pipeline_kind == "sd15":
+        pipe._base_scheduler_config = dict(pipe.scheduler.config)
+        _apply_scheduler(pipe, "dpmpp_karras")
+        pipe = pipe.to(device)
+        if use_cuda and 0.0 < vram_gb <= 8.5 and hasattr(pipe, "enable_attention_slicing"):
+            pipe.enable_attention_slicing()
+        if use_mps:
+            with torch.inference_mode():
+                _ = pipe(
+                    prompt="warmup",
+                    width=512,
+                    height=512,
+                    num_inference_steps=1,
+                )
+                torch.mps.synchronize()
+    else:
+        if use_cuda:
+            if vram_gb >= 22.0:
+                pipe = pipe.to("cuda")
+            elif hasattr(pipe, "enable_model_cpu_offload"):
+                pipe.enable_model_cpu_offload()
+            else:
+                pipe = pipe.to("cuda")
+            vae = getattr(pipe, "vae", None)
+            if vae is not None:
+                if hasattr(vae, "enable_tiling"):
+                    vae.enable_tiling()
+                if hasattr(vae, "enable_slicing"):
+                    vae.enable_slicing()
+        elif use_mps:
+            pipe = pipe.to("mps")
+        else:
+            pipe = pipe.to("cpu")
 
     return pipe
 
 
 def _instantiate_model(model_key: str, quantize: int | None) -> Any:
-    """Instantiates the requested mflux or diffusers model tuned for Apple Silicon."""
+    """Instantiates the requested mflux (Apple MLX) or diffusers (CUDA/MPS/CPU) model."""
     spec = MODEL_SPECS[model_key]
     if spec["backend"] == "diffusers":
-        return _instantiate_diffusers_model(spec["repo_id"])
+        return _instantiate_diffusers_model(
+            spec["repo_id"],
+            pipeline_kind=str(spec.get("diffusers_pipeline") or "sd15"),
+        )
+
+    if not is_mlx_supported():
+        raise RuntimeError(
+            f"Model {model_key!r} uses Apple Silicon MLX, which is only available on macOS arm64. "
+            "On Windows / Linux, choose DreamShaper 8, Z-Image Turbo (CUDA / CPU), or FLUX.1 Schnell (CUDA / CPU)."
+        )
 
     from mflux.models.common.config import ModelConfig
     from mflux.models.common.vae.block_decoder import VAEBlockDecoder
@@ -1501,7 +1816,11 @@ def generate_image(
         )
 
     spec = MODEL_SPECS[model_key]
-    if spec["backend"] == "diffusers" and scheduler_key not in DIFFUSERS_SCHEDULERS:
+    if (
+        spec["backend"] == "diffusers"
+        and spec.get("supports_scheduler_switch", True)
+        and scheduler_key not in DIFFUSERS_SCHEDULERS
+    ):
         raise ValueError(
             f"Unknown scheduler {scheduler_key!r}. Valid options: {list(DIFFUSERS_SCHEDULERS.keys())}"
         )
@@ -1562,8 +1881,11 @@ def generate_image(
             item_prompt = prompt_text
         item_prompts.append(item_prompt)
 
-    # T5/LLM encoders (Z-Image, FLUX) can't parse `(text:1.3)` weights: keep text, drop syntax
-    if spec["backend"] != "diffusers":
+    # T5/LLM encoders (Z-Image, FLUX on MLX or Diffusers) can't parse `(text:1.3)` weights
+    is_sd15_diffusers = (
+        spec["backend"] == "diffusers" and spec.get("diffusers_pipeline", "sd15") == "sd15"
+    )
+    if not is_sd15_diffusers:
         item_prompts = [
             strip_prompt_weights(p) if has_prompt_weights(p) else p for p in item_prompts
         ]
@@ -1578,17 +1900,36 @@ def generate_image(
         import torch
 
         model = load_model(model_key, effective_quantize)
-        _apply_scheduler(model, scheduler_key)
+        pipeline_kind = str(spec.get("diffusers_pipeline") or "sd15")
+        if spec.get("supports_scheduler_switch", True):
+            _apply_scheduler(model, scheduler_key)
         cfg = float(
             guidance_scale
             if guidance_scale is not None
-            else spec["default_guidance"]
+            else (spec["default_guidance"] if spec["default_guidance"] is not None else 0.0)
         )
-        neg = (negative_prompt or "").strip() or None
+        neg = (
+            ((negative_prompt or "").strip() or None)
+            if spec.get("supports_negative_prompt", False)
+            else None
+        )
         distinct_prompts = len(set(item_prompts)) > 1
 
+        def _make_img2img_pipe(base_pipe: Any) -> Any:
+            if pipeline_kind == "z_image":
+                from diffusers import ZImageImg2ImgPipeline
+
+                return ZImageImg2ImgPipeline.from_pipe(base_pipe)
+            if pipeline_kind == "flux":
+                from diffusers import FluxImg2ImgPipeline
+
+                return FluxImg2ImgPipeline.from_pipe(base_pipe)
+            from diffusers import StableDiffusionImg2ImgPipeline
+
+            return StableDiffusionImg2ImgPipeline.from_pipe(base_pipe)
+
         with torch.inference_mode():
-            enc_device = "mps" if torch.backends.mps.is_available() else "cpu"
+            enc_device = detect_torch_device()
             te = getattr(model, "text_encoder", None)
             te_dev = getattr(te, "device", None)
             if isinstance(te_dev, (str, torch.device)):
@@ -1598,7 +1939,11 @@ def generate_image(
                 total_batch_steps = num_steps * batch_size
                 for idx, (i_seed, i_prompt) in enumerate(zip(item_seeds, item_prompts)):
                     gen = torch.Generator(device="cpu").manual_seed(i_seed)
-                    chunked_embeds = _encode_sd15_long_prompt(model, i_prompt, neg, enc_device)
+                    chunked_embeds = (
+                        _encode_sd15_long_prompt(model, i_prompt, neg, enc_device)
+                        if pipeline_kind == "sd15"
+                        else None
+                    )
 
                     def _on_item_step_end(
                         _pipe: Any,
@@ -1628,12 +1973,12 @@ def generate_image(
                         call_kwargs["negative_prompt_embeds"] = chunked_embeds[1]
                     else:
                         call_kwargs["prompt"] = i_prompt
-                        call_kwargs["negative_prompt"] = neg
+                        if neg is not None:
+                            call_kwargs["negative_prompt"] = neg
                     if progress_callback is not None:
                         call_kwargs["callback_on_step_end"] = _on_item_step_end
                     output = model(**call_kwargs)
-                    if torch.backends.mps.is_available():
-                        torch.mps.synchronize()
+                    _sync_torch_device(torch)
 
                     item_pil = list(output.images)[0]
                     suffix = f"_{idx + 1}" if batch_size > 1 else ""
@@ -1660,12 +2005,14 @@ def generate_image(
                         )
                     return callback_kwargs
 
-                chunked_embeds = _encode_sd15_long_prompt(model, active_prompt, neg, enc_device)
+                chunked_embeds = (
+                    _encode_sd15_long_prompt(model, active_prompt, neg, enc_device)
+                    if pipeline_kind == "sd15"
+                    else None
+                )
 
                 if source_image_bytes is not None:
-                    from diffusers import StableDiffusionImg2ImgPipeline
-
-                    img2img = StableDiffusionImg2ImgPipeline.from_pipe(model)
+                    img2img = _make_img2img_pipe(model)
                     with Image.open(io.BytesIO(source_image_bytes)) as src_im:
                         init_img = src_im.convert("RGB").resize(
                             (valid_w, valid_h),
@@ -1679,12 +2026,16 @@ def generate_image(
                         "num_images_per_prompt": batch_size,
                         "generator": gen,
                     }
+                    if pipeline_kind in {"z_image", "flux"}:
+                        call_kwargs["width"] = valid_w
+                        call_kwargs["height"] = valid_h
                     if chunked_embeds is not None:
                         call_kwargs["prompt_embeds"] = chunked_embeds[0]
                         call_kwargs["negative_prompt_embeds"] = chunked_embeds[1]
                     else:
                         call_kwargs["prompt"] = active_prompt
-                        call_kwargs["negative_prompt"] = neg
+                        if neg is not None:
+                            call_kwargs["negative_prompt"] = neg
                     if progress_callback is not None:
                         call_kwargs["callback_on_step_end"] = _on_step_end
                     output = img2img(**call_kwargs)
@@ -1702,13 +2053,13 @@ def generate_image(
                         call_kwargs["negative_prompt_embeds"] = chunked_embeds[1]
                     else:
                         call_kwargs["prompt"] = active_prompt
-                        call_kwargs["negative_prompt"] = neg
+                        if neg is not None:
+                            call_kwargs["negative_prompt"] = neg
                     if progress_callback is not None:
                         call_kwargs["callback_on_step_end"] = _on_step_end
                     output = model(**call_kwargs)
 
-                if torch.backends.mps.is_available():
-                    torch.mps.synchronize()
+                _sync_torch_device(torch)
 
                 for idx, item in enumerate(list(output.images)):
                     suffix = f"_{idx + 1}" if batch_size > 1 else ""

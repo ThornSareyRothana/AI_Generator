@@ -742,3 +742,61 @@ def test_t2v_and_i2i_high_priority_pickers_and_persistence(
         "camera_movement",
     ]
     assert [w for w in reopened.selectbox if w.key == "t2v_priority_level"][0].value == "strong"
+
+
+def test_windows_ui_loads_with_diffusers_models_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved_path = tmp_path / "win_ui_prompts.json"
+    monkeypatch.setenv("STUDIO_SAVED_PROMPTS_PATH", str(saved_path))
+
+    win_hw = {
+        "os": "windows",
+        "accelerator": "cuda",
+        "device_label": "NVIDIA GEFORCE RTX 4080 · 16 GB VRAM",
+        "gpu_name": "NVIDIA GeForce RTX 4080",
+        "vram_total_gb": 16.0,
+        "memory_label": "System RAM",
+        "mlx_available": False,
+        "cuda_available": True,
+        "mps_available": False,
+    }
+    win_tel = {
+        "cpu_percent": 18.0,
+        "ram_used_gb": 12.0,
+        "ram_total_gb": 32.0,
+        "ram_percent": 37.5,
+        "low_power_mode": False,
+        "os": "windows",
+        "accelerator": "cuda",
+        "device_label": win_hw["device_label"],
+        "memory_label": "System RAM",
+        "vram_used_gb": 2.4,
+        "vram_total_gb": 16.0,
+        "vram_percent": 15.0,
+    }
+
+    with (
+        patch("local_image_gen.is_mlx_supported", return_value=False),
+        patch("local_image_gen.is_mlx_video_supported", return_value=False),
+        patch("local_video_gen.is_mlx_video_supported", return_value=False),
+        patch("local_image_gen.get_hardware_profile", return_value=win_hw),
+        patch("local_image_gen.get_system_telemetry", return_value=win_tel),
+    ):
+        at = AppTest.from_file(APP_PATH)
+        at.run(timeout=15)
+        assert not at.exception
+
+        model_sel = [w for w in at.sidebar.selectbox if w.key == "sidebar_model_key"][0]
+        assert model_sel.value == "dreamshaper-8"
+        assert len(model_sel.options) == 3
+        assert any("DreamShaper 8" in o for o in model_sel.options)
+        assert any("Z-Image Turbo (CUDA / CPU)" in o for o in model_sel.options)
+        assert any("FLUX.1 Schnell (CUDA / CPU)" in o for o in model_sel.options)
+        assert not any("MLX" in o for o in model_sel.options)
+
+        at.segmented_control[0].set_value("Text-to-Video").run(timeout=15)
+        assert not at.exception
+        v_sel = [w for w in at.selectbox if w.key == "t2v_model_key"][0]
+        assert v_sel.value == "wan2.2-ti2v-5b-diffusers"
