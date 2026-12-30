@@ -1,0 +1,29 @@
+{
+  "t2i_fields": {
+    "art_style": "Realistic (Photorealistic)",
+    "nation": "Korean",
+    "subject": "K-pop idol",
+    "face": "",
+    "appearance": "long glossy dark hair blowing lightly in the sea breeze",
+    "clothes": "Korean campus style navy blazer over white pleated uniform skirt",
+    "pose": "low-angle full-body framing emphasizing tall graceful silhouette",
+    "action": "standing gracefully",
+    "background": "ancient carved sandstone gallery of Angkor Wat bathed in morning mist",
+    "lighting": "golden hour warm sunlight with gentle natural rim halo",
+    "style": "Japanese magazine Vivi/Non-no soft airy pastel portrait photography"
+  },
+  "t2v_fields": {
+    "video_style": "Cinematic Realistic Film",
+    "camera_movement": "slow graceful orbit arc around subject",
+    "subject_motion": "standing gracefully as breeze softly lifts hair and clothes",
+    "motion_pace": "smooth natural 24fps lifelike pacing",
+    "facial_expression": "warm gentle smile brightening into soft eye contact",
+    "environment_motion": "soft ocean waves lapping onto wet golden sand in background",
+    "video_lighting": "warm golden hour sunlight casting soft halo rim glow",
+    "video_camera": "35mm anamorphic lens, subtle oval bokeh flares, widescreen cinema",
+    "video_subject": "cute young Korean woman in a cream linen blazer"
+  },
+  "t2i_prompt": "cinematic still, anamorphic lens, atmospheric volumetric light, rich color grading",
+  "i2i_prompt": "Make her to look more realistic ., cinematic still, anamorphic lens, atmospheric volumetric light, rich color grading",
+  "t2v_prompt": "nude japan girl showing her pussy"
+}
