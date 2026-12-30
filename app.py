@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import html
 import io
 from pathlib import Path
 import random
@@ -83,7 +82,7 @@ from prompt_builder import (
 
 st.set_page_config(
     page_title="Local AI Image Studio",
-    page_icon=None,
+    page_icon=":material/auto_awesome:",
     layout="wide",
 )
 
@@ -94,6 +93,14 @@ PAGES: list[str] = [
     "Gallery",
     "Video Gallery",
 ]
+
+PAGE_LABELS: dict[str, str] = {
+    "Text-to-Image": ":material/image: Text-to-Image",
+    "Image-to-Image": ":material/auto_fix_high: Image-to-Image",
+    "Text-to-Video": ":material/movie: Text-to-Video",
+    "Gallery": ":material/photo_library: Gallery",
+    "Video Gallery": ":material/video_library: Video Gallery",
+}
 
 DEFAULT_NEGATIVE_PROMPT = (
     "blurry, low quality, distorted face, asymmetrical eyes, melted features, "
@@ -115,125 +122,21 @@ VIDEO_MOTION_PRESETS: dict[str, str] = {
     "Golden Hour": ", warm golden hour sunlight with delicate shimmering highlights",
 }
 
-STUDIO_CSS = """
-<style>
-.stApp {
-    background-color: #111214;
-}
-[data-testid="stSidebar"] {
-    background-color: #151619;
-    border-right: 1px solid #26272B;
-}
-.block-container {
-    padding-top: 2rem;
-    padding-bottom: 2.5rem;
-}
-h1 {
-    color: #F4F4F6 !important;
-    font-size: 1.8rem !important;
-    font-weight: 650 !important;
-    letter-spacing: -0.025em !important;
-    margin-bottom: 0.25rem !important;
-}
-.status-strip {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 0.76rem;
-    color: #8E929B;
-    padding: 6px 0 14px 0;
-    border-bottom: 1px solid #23252A;
-    margin-bottom: 14px;
-}
-.status-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    display: inline-block;
-    margin-right: 2px;
-}
-.status-dot-green {
-    background-color: #22C55E;
-}
-.status-dot-amber {
-    background-color: #D9822B;
-}
-.status-sep {
-    color: #3A3D45;
-}
-.studio-card {
-    background-color: #1A1B1F;
-    border: 1px solid #27292F;
-    border-radius: 8px;
-    padding: 12px 14px;
-    margin-bottom: 10px;
-}
-.prompt-preview {
-    background-color: #16171A;
-    border: 1px solid #27292F;
-    border-left: 3px solid #D9822B;
-    border-radius: 6px;
-    padding: 10px 12px;
-    margin: 8px 0 12px 0;
-    font-size: 0.85rem;
-    color: #D4D4D8;
-    line-height: 1.45;
-}
-.prompt-preview-label {
-    color: #8E929B;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 0.72rem;
-    letter-spacing: 0.06em;
-    margin-right: 8px;
-}
-.canvas-empty {
-    background-color: #151619;
-    border: 1px dashed #2D3038;
-    border-radius: 8px;
-    padding: 72px 24px;
-    text-align: center;
-    color: #71757E;
-    font-size: 0.86rem;
-}
-.stButton > button[kind="primary"] {
-    background: #F2F2F4 !important;
-    color: #111214 !important;
-    border: 1px solid #E4E4E7 !important;
-    font-weight: 600 !important;
-    border-radius: 7px !important;
-    box-shadow: none !important;
-    transition: background 0.12s ease;
-}
-.stButton > button[kind="primary"]:hover {
-    background: #FFFFFF !important;
-}
-.stButton > button[kind="secondary"],
-.stDownloadButton > button {
-    background-color: #1B1C20 !important;
-    border: 1px solid #2C2E35 !important;
-    color: #E4E4E7 !important;
-    border-radius: 7px !important;
-}
-.stButton > button[kind="secondary"]:hover,
-.stDownloadButton > button:hover {
-    background-color: #23252B !important;
-    border-color: #3D404A !important;
-}
-[data-baseweb="input"] > div,
-[data-baseweb="textarea"] > div,
-[data-baseweb="select"] > div {
-    background-color: #16171A !important;
-    border: 1px solid #2A2C33 !important;
-    border-radius: 6px !important;
-}
-[data-testid="stImage"] img {
-    border-radius: 6px;
-    border: 1px solid #2A2C33;
-}
-</style>
-"""
+
+def _render_prompt_preview(label: str, text: str) -> None:
+    """Renders a clean native bordered card showing the exact prompt sent to the model."""
+    with st.container(border=True):
+        st.badge(label, icon=":material/auto_awesome:", color="orange")
+        st.markdown(text)
+
+
+def _render_empty_canvas(message: str, icon: str = ":material/image:") -> None:
+    """Renders a native bordered empty-state placeholder for output panels."""
+    with st.container(border=True):
+        st.space("medium")
+        st.markdown(f"{icon}", text_alignment="center")
+        st.caption(message, text_alignment="center")
+        st.space("medium")
 
 
 def _init_session_state() -> None:
@@ -315,7 +218,7 @@ def _to_png_bytes(raw_bytes: bytes) -> bytes:
         return buf.getvalue()
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(max_entries=400, show_spinner=False)
 def _make_thumbnail_bytes(path_str: str, mtime: float, max_size: int = 240) -> bytes:
     """Returns a cached JPEG thumbnail so large galleries render quickly."""
     with Image.open(path_str) as img:
@@ -346,9 +249,9 @@ def _render_visual_gallery_picker(
         current_str = valid_strs[0]
         st.session_state[state_key] = current_str
 
-    st.caption("Choose Saved Image")
+    st.caption("Choose a saved image")
     with st.container(height=320, border=True):
-        cols = st.columns(columns)
+        grid = st.grid(columns, gap="small")
         for idx, img_path in enumerate(saved):
             p_str = str(img_path)
             is_selected = p_str == current_str
@@ -356,11 +259,12 @@ def _render_visual_gallery_picker(
                 thumb = _make_thumbnail_bytes(p_str, img_path.stat().st_mtime)
             except Exception:
                 continue
-            with cols[idx % columns]:
-                st.image(thumb, width="stretch")
+            with grid.cell():
+                st.image(thumb, alt=f"Saved image thumbnail {img_path.name}", width="stretch")
                 if is_selected:
                     st.button(
                         "Selected",
+                        icon=":material/check:",
                         type="primary",
                         width="stretch",
                         disabled=True,
@@ -508,7 +412,7 @@ def _render_face_identity_control(prefix: str) -> tuple[str, int | None]:
     if st.session_state.get(mode_key) not in FACE_VARIETY_MODES:
         st.session_state[mode_key] = "auto"
 
-    c_mode, c_id, c_roll = st.columns([2.2, 1.3, 0.9])
+    c_mode, c_id, c_roll = st.columns([2.2, 1.3, 0.9], vertical_alignment="bottom")
     with c_mode:
         face_mode = st.selectbox(
             "Face Identity (Anti-Same-Face)",
@@ -530,9 +434,9 @@ def _render_face_identity_control(prefix: str) -> tuple[str, int | None]:
                 )
             )
         with c_roll:
-            st.markdown("<div style='height: 1.75rem;'></div>", unsafe_allow_html=True)
             st.button(
                 "New ID",
+                icon=":material/shuffle:",
                 width="stretch",
                 key=f"{prefix}_roll_face_btn",
                 on_click=_roll_face_id,
@@ -655,34 +559,45 @@ def _send_image_to_t2v(img_bytes: bytes, name: str) -> None:
     st.toast(f"Loaded {name} into Text-to-Video!")
 
 
+def _send_image_path_to_i2i(path_str: str) -> None:
+    """Loads an image from disk on demand and sends it to Image-to-Image."""
+    img_path = Path(path_str)
+    try:
+        _send_image_to_i2i(_to_png_bytes(img_path.read_bytes()), img_path.name)
+    except Exception as exc:
+        st.toast(f"Could not load {img_path.name}: {exc}")
+
+
+def _send_image_path_to_t2v(path_str: str) -> None:
+    """Loads an image from disk on demand and sends it to Text-to-Video."""
+    img_path = Path(path_str)
+    try:
+        _send_image_to_t2v(_to_png_bytes(img_path.read_bytes()), img_path.name)
+    except Exception as exc:
+        st.toast(f"Could not load {img_path.name}: {exc}")
+
+
 @st.fragment(run_every=2)
 def _render_system_monitor() -> None:
     tel = get_system_telemetry()
     ram_frac = min(1.0, max(0.0, tel["ram_percent"] / 100.0))
-    device_label = html.escape(str(tel.get("device_label") or "LOCAL DEVICE"))
+    device_label = str(tel.get("device_label") or "LOCAL DEVICE")
     memory_label = str(tel.get("memory_label") or "Memory")
-    vram_line = ""
+    stats_parts = [
+        f"RAM **{tel['ram_used_gb']:.1f}/{tel['ram_total_gb']:.1f} GB** ({tel['ram_percent']:.0f}%)"
+    ]
     if tel.get("vram_used_gb") is not None and tel.get("vram_total_gb"):
-        vram_line = (
-            f" &nbsp;·&nbsp; VRAM {tel['vram_used_gb']:.1f} / {tel['vram_total_gb']:.1f} GB"
+        stats_parts.append(
+            f"VRAM **{tel['vram_used_gb']:.1f}/{tel['vram_total_gb']:.1f} GB**"
         )
-    st.markdown(
-        f"""
-        <div class="studio-card">
-          <div style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:0.72rem; color:#8E929B; letter-spacing:0.06em;">
-            {device_label}
-          </div>
-          <div style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:0.83rem; color:#EAEAEF; margin-top:4px; font-variant-numeric: tabular-nums;">
-            RAM {tel['ram_used_gb']:.1f} / {tel['ram_total_gb']:.1f} GB ({tel['ram_percent']:.0f}%){vram_line} &nbsp;·&nbsp; CPU {tel['cpu_percent']:.0f}%
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    st.progress(ram_frac, text=f"{memory_label} {tel['ram_percent']:.0f}% used")
-    if tel.get("vram_percent") is not None:
-        vram_frac = min(1.0, max(0.0, float(tel["vram_percent"]) / 100.0))
-        st.progress(vram_frac, text=f"GPU VRAM {tel['vram_percent']:.0f}% used")
+    stats_parts.append(f"CPU **{tel['cpu_percent']:.0f}%**")
+    with st.container(border=True):
+        st.caption(f":material/memory: {device_label}")
+        st.markdown(" · ".join(stats_parts))
+        st.progress(ram_frac, text=f"{memory_label} {tel['ram_percent']:.0f}% used")
+        if tel.get("vram_percent") is not None:
+            vram_frac = min(1.0, max(0.0, float(tel["vram_percent"]) / 100.0))
+            st.progress(vram_frac, text=f"GPU VRAM {tel['vram_percent']:.0f}% used")
     accel = tel.get("accelerator")
     if accel in {"mlx", "mps"}:
         st.caption("Inference runs on Apple Metal GPU cores (CPU stays low ~10–15%).")
@@ -798,7 +713,7 @@ def _render_video_download_panel(model_key: str) -> None:
 
 def _render_sidebar() -> tuple[str, int | None, str, int]:
     with st.sidebar:
-        st.header("Inspector")
+        st.header("Inspector", icon=":material/tune:")
         _render_system_monitor()
 
         available_models = get_available_model_keys()
@@ -822,7 +737,7 @@ def _render_sidebar() -> tuple[str, int | None, str, int]:
         if spec["backend"] == "mflux":
             if spec.get("prequantized"):
                 quantize = int(spec["quantize_bits"])
-                st.info("4-bit Pre-Quantized · Native Apple Silicon MLX")
+                st.caption(":material/bolt: 4-bit Pre-Quantized · Native Apple Silicon MLX")
             else:
                 quantize = st.selectbox(
                     "Quantization",
@@ -832,7 +747,7 @@ def _render_sidebar() -> tuple[str, int | None, str, int]:
                     key="sidebar_quantize",
                 )
         else:
-            st.info(f"PyTorch Diffusers · {get_engine_label(model_key)}")
+            st.caption(f":material/bolt: PyTorch Diffusers · {get_engine_label(model_key)}")
             if spec.get("supports_scheduler_switch", True):
                 scheduler_key = st.selectbox(
                     "Sampler / Scheduler",
@@ -852,17 +767,23 @@ def _render_sidebar() -> tuple[str, int | None, str, int]:
 
         if st.button(
             "Unload Model from Memory",
+            icon=":material/memory:",
             width="stretch",
             key="sidebar_unload",
         ):
             clear_model_cache()
             st.toast("Model unloaded and GPU cache cleared.")
 
-        with st.expander("Model Storage Overview"):
-            for k in available_models:
-                st.caption(format_model_label(k))
+        storage_exp = st.expander(
+            "Model Storage Overview",
+            icon=":material/hard_drive:",
+            on_change="rerun",
+        )
+        if storage_exp.open:
+            with storage_exp:
+                for k in available_models:
+                    st.caption(format_model_label(k))
 
-        st.divider()
         st.caption(f"Outputs saved under `{OUTPUT_IMAGES_DIR}/`.")
     return model_key, quantize, scheduler_key, batch_size
 
@@ -909,7 +830,7 @@ def _render_generation_controls(
             key=f"{prefix}_neg_prompt",
         )
 
-    with st.expander("Custom Dimensions, Seed & Guidance"):
+    with st.expander("Custom Dimensions, Seed & Guidance", icon=":material/tune:"):
         d1, d2 = st.columns(2)
         with d1:
             width = st.number_input(
@@ -940,9 +861,9 @@ def _render_generation_controls(
                 key=f"{prefix}_cfg_{model_key}",
             )
 
-        s1, s2 = st.columns([1, 2])
+        s1, s2 = st.columns([1, 2], vertical_alignment="bottom")
         with s1:
-            use_random_seed = st.checkbox(
+            use_random_seed = st.toggle(
                 "Random Seed",
                 value=True,
                 key=f"{prefix}_random_seed",
@@ -966,12 +887,11 @@ def _render_generation_controls(
 
 def _render_style_chips(prefix: str, prompt_key: str) -> None:
     st.caption("Quick style boosters:")
-    cols = st.columns(len(STYLE_PRESETS))
-    for idx, (label, suffix) in enumerate(STYLE_PRESETS.items()):
-        with cols[idx]:
+    with st.container(horizontal=True):
+        for idx, (label, suffix) in enumerate(STYLE_PRESETS.items()):
             st.button(
-                f"+ {label}",
-                width="stretch",
+                label,
+                icon=":material/add:",
                 key=f"{prefix}_style_{idx}",
                 on_click=_append_prompt_style,
                 args=(prompt_key, suffix),
@@ -985,22 +905,30 @@ def _render_result_panel(result, prefix: str) -> None:
 
     if len(items) == 1:
         out_path, img_bytes = items[0]
-        st.image(img_bytes, caption=out_path.name, width="stretch")
+        st.image(
+            img_bytes,
+            caption=out_path.name,
+            alt=f"Generated image {out_path.name}",
+            width="stretch",
+        )
         st.caption(_format_result_caption(result, item_index=0))
         b1, b2 = st.columns(2)
         with b1:
             st.download_button(
                 "Download PNG",
+                icon=":material/download:",
                 data=img_bytes,
                 file_name=out_path.name,
                 mime="image/png",
+                on_click="ignore",
                 width="stretch",
                 key=f"{prefix}_download_btn",
             )
         with b2:
             if prefix == "t2i":
                 st.button(
-                    "Send to Image-to-Image →",
+                    "Send to Image-to-Image",
+                    icon=":material/auto_fix_high:",
                     width="stretch",
                     key=f"{prefix}_send_to_i2i",
                     on_click=_send_image_to_i2i,
@@ -1011,7 +939,8 @@ def _render_result_panel(result, prefix: str) -> None:
                 v_col, lock_col = st.columns(2)
                 with v_col:
                     st.button(
-                        "Animate Video →",
+                        "Animate Video",
+                        icon=":material/movie:",
                         width="stretch",
                         key=f"{prefix}_send_to_t2v",
                         on_click=_send_image_to_t2v,
@@ -1020,6 +949,7 @@ def _render_result_panel(result, prefix: str) -> None:
                 with lock_col:
                     st.button(
                         "Lock This Face",
+                        icon=":material/lock:",
                         width="stretch",
                         key=f"{prefix}_lock_face_0",
                         on_click=_lock_face_id,
@@ -1027,7 +957,8 @@ def _render_result_panel(result, prefix: str) -> None:
                     )
             else:
                 st.button(
-                    "Animate Video →",
+                    "Animate Video",
+                    icon=":material/movie:",
                     width="stretch",
                     key=f"{prefix}_send_to_t2v",
                     on_click=_send_image_to_t2v,
@@ -1035,20 +966,27 @@ def _render_result_panel(result, prefix: str) -> None:
                 )
     else:
         st.caption(_format_result_caption(result))
-        cols = st.columns(2)
+        grid = st.grid(2, border=True)
         for idx, (out_path, img_bytes) in enumerate(items):
-            with cols[idx % 2]:
+            with grid.cell():
                 item_cap = (
                     f"{out_path.name} · Face ID: {face_seeds[idx]}"
                     if idx < len(face_seeds)
                     else out_path.name
                 )
-                st.image(img_bytes, caption=item_cap, width="stretch")
+                st.image(
+                    img_bytes,
+                    caption=item_cap,
+                    alt=f"Generated batch image {idx + 1}: {out_path.name}",
+                    width="stretch",
+                )
                 st.download_button(
                     f"Download #{idx + 1}",
+                    icon=":material/download:",
                     data=img_bytes,
                     file_name=out_path.name,
                     mime="image/png",
+                    on_click="ignore",
                     width="stretch",
                     key=f"{prefix}_download_btn_{idx}",
                 )
@@ -1056,7 +994,8 @@ def _render_result_panel(result, prefix: str) -> None:
                     a1, a2 = st.columns(2)
                     with a1:
                         st.button(
-                            f"Remix #{idx + 1} →",
+                            f"Remix #{idx + 1}",
+                            icon=":material/auto_fix_high:",
                             width="stretch",
                             key=f"{prefix}_send_to_i2i_{idx}",
                             on_click=_send_image_to_i2i,
@@ -1064,7 +1003,8 @@ def _render_result_panel(result, prefix: str) -> None:
                         )
                     with a2:
                         st.button(
-                            f"Video #{idx + 1} →",
+                            f"Video #{idx + 1}",
+                            icon=":material/movie:",
                             width="stretch",
                             key=f"{prefix}_send_to_t2v_{idx}",
                             on_click=_send_image_to_t2v,
@@ -1073,6 +1013,7 @@ def _render_result_panel(result, prefix: str) -> None:
                     if idx < len(face_seeds):
                         st.button(
                             f"Lock Face #{idx + 1}",
+                            icon=":material/lock:",
                             width="stretch",
                             key=f"{prefix}_lock_face_{idx}",
                             on_click=_lock_face_id,
@@ -1080,13 +1021,19 @@ def _render_result_panel(result, prefix: str) -> None:
                         )
 
     if prompts_used:
-        with st.expander("Final Prompt Sent to Model"):
-            for idx, p_txt in enumerate(prompts_used):
-                if len(prompts_used) > 1:
-                    fid = f" (Face ID `{face_seeds[idx]}`)" if idx < len(face_seeds) else ""
-                    st.caption(f"Image #{idx + 1}{fid}: {p_txt}")
-                else:
-                    st.caption(p_txt)
+        prompt_exp = st.expander(
+            "Final Prompt Sent to Model",
+            icon=":material/description:",
+            on_change="rerun",
+        )
+        if prompt_exp.open:
+            with prompt_exp:
+                for idx, p_txt in enumerate(prompts_used):
+                    if len(prompts_used) > 1:
+                        fid = f" (Face ID `{face_seeds[idx]}`)" if idx < len(face_seeds) else ""
+                        st.caption(f"Image #{idx + 1}{fid}: {p_txt}")
+                    else:
+                        st.caption(p_txt)
 
 
 def _run_generation_with_progress(
@@ -1117,7 +1064,7 @@ def _run_generation_with_progress(
             cols = st.columns(2)
             for i, (p, b) in enumerate(streamed_items):
                 with cols[i % 2]:
-                    st.image(b, caption=p.name, width="stretch")
+                    st.image(b, caption=p.name, alt=f"Live batch preview {i + 1}", width="stretch")
 
     try:
         result = generate_fn(on_progress, on_image)
@@ -1183,12 +1130,13 @@ def _render_structured_builder(
     rand_btn_key: str,
     clear_btn_key: str,
 ) -> dict[str, str]:
-    header_col, rand_col, clear_col = st.columns([2.2, 1.3, 1.0])
+    header_col, rand_col, clear_col = st.columns([2.2, 1.3, 1.0], vertical_alignment="bottom")
     with header_col:
         st.markdown(f"#### {heading}")
     with rand_col:
         st.button(
             "Random Preset",
+            icon=":material/shuffle:",
             width="stretch",
             key=rand_btn_key,
             on_click=on_random,
@@ -1196,6 +1144,7 @@ def _render_structured_builder(
     with clear_col:
         st.button(
             "Clear Fields",
+            icon=":material/delete_sweep:",
             width="stretch",
             key=clear_btn_key,
             on_click=on_clear,
@@ -1333,16 +1282,18 @@ def _render_t2i_page(
         face_variety, locked_face_seed = _render_face_identity_control("t2i")
         body_type = _render_body_type_control("t2i")
 
-        prompt_mode = st.radio(
+        prompt_mode = st.segmented_control(
             "Prompt Mode",
             options=["Prompt Builder", "Direct Custom Prompt"],
-            horizontal=True,
+            default="Prompt Builder",
+            selection_mode="single",
+            required=True,
             key="t2i_prompt_mode",
         )
 
         if prompt_mode == "Prompt Builder":
             builder_values = _render_prompt_builder()
-            accurate_mode = st.checkbox(
+            accurate_mode = st.toggle(
                 "Smart Prompt Accuracy (natural sentences, front-loaded subject/action & auto-conflict fix)",
                 value=True,
                 key="t2i_accurate_prompt_mode",
@@ -1380,11 +1331,6 @@ def _render_t2i_page(
                 if prio_neg:
                     neg_prompt = merge_negative_prompts(neg_prompt, prio_neg)
                     st.caption(f"Auto priority negatives added: {prio_neg}")
-            elif priority_fields:
-                st.caption(
-                    "This model has no negative prompt — High Priority uses front-loading "
-                    "and reinforcement sentences instead."
-                )
             for conflict_msg in detect_prompt_conflicts(
                 builder_values, extra_prompt, priority_fields=priority_fields
             ):
@@ -1424,11 +1370,7 @@ def _render_t2i_page(
                     neg_prompt = merge_negative_prompts(neg_prompt, body_neg)
 
         if final_prompt:
-            escaped_prompt = html.escape(final_prompt)
-            st.markdown(
-                f'<div class="prompt-preview"><span class="prompt-preview-label">PROMPT</span>{escaped_prompt}</div>',
-                unsafe_allow_html=True,
-            )
+            _render_prompt_preview("PROMPT", final_prompt)
             tok_est = estimate_prompt_tokens(strip_prompt_weights(final_prompt))
             if model_key == "dreamshaper-8":
                 mode_note = (
@@ -1454,6 +1396,7 @@ def _render_t2i_page(
 
         generate_btn = st.button(
             "Generate Image",
+            icon=":material/auto_awesome:",
             type="primary",
             width="stretch",
             key="t2i_generate_btn",
@@ -1511,10 +1454,7 @@ def _render_t2i_page(
         if current:
             _render_result_panel(current, "t2i")
         else:
-            st.markdown(
-                '<div class="canvas-empty">Generated images will appear here</div>',
-                unsafe_allow_html=True,
-            )
+            _render_empty_canvas("Generated images will appear here", icon=":material/image:")
 
 
 def _render_i2i_page(
@@ -1536,17 +1476,23 @@ def _render_i2i_page(
         if st.session_state.get("i2i_source_mode") not in source_options:
             st.session_state["i2i_source_mode"] = source_options[0]
 
-        source_mode = st.radio(
+        source_mode = st.segmented_control(
             "Source Image",
             options=source_options,
-            horizontal=True,
+            selection_mode="single",
+            required=True,
             key="i2i_source_mode",
         )
 
         if source_mode == "Sent from Text-to-Image / Gallery" and sent_img:
-            st.image(sent_img["bytes"], caption=f"Source: {sent_img['name']}", width=260)
+            st.image(
+                sent_img["bytes"],
+                caption=f"Source: {sent_img['name']}",
+                alt=f"Source image {sent_img['name']} for remixing",
+                width=260,
+            )
             source_bytes = sent_img["bytes"]
-            if st.button("Clear Sent Image", key="i2i_clear_sent"):
+            if st.button("Clear Sent Image", icon=":material/close:", key="i2i_clear_sent"):
                 st.session_state["i2i_source_image"] = None
                 st.rerun()
         elif source_mode == "Saved Gallery Image":
@@ -1562,7 +1508,11 @@ def _render_i2i_page(
                 if picked:
                     source_bytes = _to_png_bytes(picked.read_bytes())
                     st.caption("Selected source image:")
-                    st.image(source_bytes, width=240)
+                    st.image(
+                        source_bytes,
+                        alt=f"Selected gallery source image {picked.name}",
+                        width=240,
+                    )
         else:
             uploaded = st.file_uploader(
                 "Upload Source Image",
@@ -1571,7 +1521,12 @@ def _render_i2i_page(
             )
             if uploaded is not None:
                 source_bytes = _to_png_bytes(uploaded.getvalue())
-                st.image(source_bytes, caption=uploaded.name, width=260)
+                st.image(
+                    source_bytes,
+                    caption=uploaded.name,
+                    alt=f"Uploaded source image {uploaded.name}",
+                    width=260,
+                )
 
         strength = st.slider(
             "Transformation Strength",
@@ -1583,7 +1538,7 @@ def _render_i2i_page(
             help="Lower stays closer to the original image; higher allows stronger changes.",
         )
 
-        match_aspect = st.checkbox(
+        match_aspect = st.toggle(
             "Match Source Image Aspect Ratio (prevents squashed/stretched faces)",
             value=True,
             key="i2i_match_aspect",
@@ -1662,14 +1617,11 @@ def _render_i2i_page(
                     neg_prompt = merge_negative_prompts(neg_prompt, i2i_prio_neg)
                     st.caption(f"Auto priority negatives added: {i2i_prio_neg}")
             if final_i2i_prompt:
-                escaped_i2i = html.escape(final_i2i_prompt)
-                st.markdown(
-                    f'<div class="prompt-preview"><span class="prompt-preview-label">REMIX PROMPT</span>{escaped_i2i}</div>',
-                    unsafe_allow_html=True,
-                )
+                _render_prompt_preview("REMIX PROMPT", final_i2i_prompt)
 
         remix_btn = st.button(
             "Remix Image",
+            icon=":material/auto_fix_high:",
             type="primary",
             width="stretch",
             key="i2i_generate_btn",
@@ -1718,10 +1670,7 @@ def _render_i2i_page(
         if current:
             _render_result_panel(current, "i2i")
         else:
-            st.markdown(
-                '<div class="canvas-empty">Remixed images will appear here</div>',
-                unsafe_allow_html=True,
-            )
+            _render_empty_canvas("Remixed images will appear here", icon=":material/auto_fix_high:")
 
 
 @st.fragment(run_every=1)
@@ -1750,8 +1699,7 @@ def _render_video_output_panel() -> None:
         return
 
     if vj.status == "completed" and vj.output_path is not None and vj.output_path.is_file():
-        video_bytes = vj.output_path.read_bytes()
-        st.video(video_bytes)
+        st.video(str(vj.output_path), alt=f"Generated video {vj.output_path.name}")
         face_str = f" · Face ID: `{vj.face_seed}`" if vj.face_seed is not None else ""
         st.caption(
             f"Model: `{vj.model_key}` · {vj.width}x{vj.height} · {vj.num_frames} frames @ 24fps · "
@@ -1761,15 +1709,18 @@ def _render_video_output_panel() -> None:
         with r1_a:
             st.download_button(
                 "Download MP4",
-                data=video_bytes,
+                icon=":material/download:",
+                data=vj.output_path.read_bytes,
                 file_name=vj.output_path.name,
                 mime="video/mp4",
+                on_click="ignore",
                 width="stretch",
                 key="t2v_download_btn",
             )
         with r1_b:
             st.button(
-                "Continue Video →",
+                "Continue Video",
+                icon=":material/fast_forward:",
                 width="stretch",
                 key="t2v_continue_video_btn",
                 on_click=_send_video_frame_to_t2v,
@@ -1779,7 +1730,8 @@ def _render_video_output_panel() -> None:
         r2_a, r2_b = st.columns(2)
         with r2_a:
             st.button(
-                "Remix Frame →",
+                "Remix Frame",
+                icon=":material/auto_fix_high:",
                 width="stretch",
                 key="t2v_remix_frame_btn",
                 on_click=_send_video_frame_to_i2i,
@@ -1789,6 +1741,7 @@ def _render_video_output_panel() -> None:
             if vj.face_seed is not None:
                 st.button(
                     "Lock This Face",
+                    icon=":material/lock:",
                     width="stretch",
                     key="t2v_lock_face_btn",
                     on_click=_lock_face_id,
@@ -1796,7 +1749,8 @@ def _render_video_output_panel() -> None:
                 )
             else:
                 st.button(
-                    "Open Video Gallery →",
+                    "Open Video Gallery",
+                    icon=":material/video_library:",
                     width="stretch",
                     key="t2v_open_vgal_btn",
                     on_click=_open_page,
@@ -1805,7 +1759,8 @@ def _render_video_output_panel() -> None:
 
         if vj.face_seed is not None:
             st.button(
-                "Open Video Gallery →",
+                "Open Video Gallery",
+                icon=":material/video_library:",
                 width="stretch",
                 key="t2v_open_vgal_btn_alt",
                 on_click=_open_page,
@@ -1813,8 +1768,14 @@ def _render_video_output_panel() -> None:
             )
 
         if vj.prompt_used:
-            with st.expander("Final Prompt Sent to Model"):
-                st.caption(vj.prompt_used)
+            v_prompt_exp = st.expander(
+                "Final Prompt Sent to Model",
+                icon=":material/description:",
+                on_change="rerun",
+            )
+            if v_prompt_exp.open:
+                with v_prompt_exp:
+                    st.caption(vj.prompt_used)
         return
 
     if vj.status == "error":
@@ -1828,32 +1789,32 @@ def _render_video_output_panel() -> None:
     saved_videos = _list_saved_videos()
     if saved_videos:
         latest = saved_videos[0]
-        st.caption(f"Latest Generated Video ({len(saved_videos)} total in Video Gallery)")
-        st.video(latest.read_bytes())
+        st.caption(f"Latest generated video ({len(saved_videos)} total in Video Gallery)")
+        st.video(str(latest), alt=f"Latest generated video {latest.name}")
         st.caption(latest.name)
         b1, b2 = st.columns(2)
         with b1:
             st.download_button(
                 "Download MP4",
-                data=latest.read_bytes(),
+                icon=":material/download:",
+                data=latest.read_bytes,
                 file_name=latest.name,
                 mime="video/mp4",
+                on_click="ignore",
                 width="stretch",
                 key="t2v_latest_download_btn",
             )
         with b2:
             st.button(
-                f"All Videos ({len(saved_videos)}) →",
+                f"All Videos ({len(saved_videos)})",
+                icon=":material/video_library:",
                 width="stretch",
                 key="t2v_latest_open_vgal_btn",
                 on_click=_open_page,
                 args=("Video Gallery",),
             )
     else:
-        st.markdown(
-            '<div class="canvas-empty">Generated videos will appear here</div>',
-            unsafe_allow_html=True,
-        )
+        _render_empty_canvas("Generated videos will appear here", icon=":material/movie:")
 
 
 def _render_t2v_page() -> None:
@@ -1921,7 +1882,7 @@ def _render_t2v_page() -> None:
                 f"({seg_str} frames → ~{approx_secs:.1f}s @ 24fps · {len(planned_segments) * int(steps)} total denoising steps)."
             )
 
-        realism_boost = st.checkbox(
+        realism_boost = st.toggle(
             "Realism Boost (balanced highlight exposure, natural skin texture & Wan 2.2 anti-overexposure filter)",
             value=True,
             key="t2v_realism_boost",
@@ -1931,9 +1892,10 @@ def _render_t2v_page() -> None:
         sent_img = st.session_state.get("t2v_source_image")
         with st.expander(
             "Animate Reference Image (Optional Image-to-Video)",
+            icon=":material/image:",
             expanded=bool(st.session_state.get("t2v_use_source_image")),
         ):
-            use_ref = st.checkbox(
+            use_ref = st.toggle(
                 "Animate an image instead of pure text-to-video",
                 key="t2v_use_source_image",
             )
@@ -1944,16 +1906,22 @@ def _render_t2v_page() -> None:
                 if st.session_state.get("t2v_source_mode") not in source_options:
                     st.session_state["t2v_source_mode"] = source_options[0]
 
-                source_mode = st.radio(
+                source_mode = st.segmented_control(
                     "Reference Image Source",
                     options=source_options,
-                    horizontal=True,
+                    selection_mode="single",
+                    required=True,
                     key="t2v_source_mode",
                 )
                 if source_mode == "Sent from Image Studio" and sent_img:
-                    st.image(sent_img["bytes"], caption=f"Source: {sent_img['name']}", width=240)
+                    st.image(
+                        sent_img["bytes"],
+                        caption=f"Source: {sent_img['name']}",
+                        alt=f"Reference frame {sent_img['name']} for video animation",
+                        width=240,
+                    )
                     source_bytes = sent_img["bytes"]
-                    if st.button("Clear Sent Image", key="t2v_clear_sent"):
+                    if st.button("Clear Sent Image", icon=":material/close:", key="t2v_clear_sent"):
                         st.session_state["t2v_source_image"] = None
                         st.session_state["t2v_use_source_image"] = False
                         st.rerun()
@@ -1970,7 +1938,11 @@ def _render_t2v_page() -> None:
                         if picked:
                             source_bytes = _to_png_bytes(picked.read_bytes())
                             st.caption("Selected reference frame:")
-                            st.image(source_bytes, width=240)
+                            st.image(
+                                source_bytes,
+                                alt=f"Selected reference frame {picked.name}",
+                                width=240,
+                            )
                 else:
                     uploaded = st.file_uploader(
                         "Upload Starting Frame",
@@ -1979,14 +1951,19 @@ def _render_t2v_page() -> None:
                     )
                     if uploaded is not None:
                         source_bytes = _to_png_bytes(uploaded.getvalue())
-                        st.image(source_bytes, caption=uploaded.name, width=240)
+                        st.image(
+                            source_bytes,
+                            caption=uploaded.name,
+                            alt=f"Uploaded starting frame {uploaded.name}",
+                            width=240,
+                        )
 
         kf_model_key = get_photo_first_keyframe_model_key()
         kf_model_label = MODEL_SPECS[kf_model_key]["label"]
         z_image_ready = is_model_cached(kf_model_key)
         photo_first = False
         if not use_ref:
-            photo_first = st.checkbox(
+            photo_first = st.toggle(
                 f"Photo-First Ultra-Realism (generate crisp starting frame with {kf_model_label} → animate with Wan 2.2)",
                 value=z_image_ready,
                 disabled=(not z_image_ready),
@@ -1995,13 +1972,13 @@ def _render_t2v_page() -> None:
             if not z_image_ready:
                 st.caption(f"Download {kf_model_label} in the sidebar to enable automatic Photo-First mode.")
 
-        cinema_finish = st.checkbox(
+        cinema_finish = st.toggle(
             "Cinema Finishing Pass (filmic highlight roll-off, anti-drift exposure lock, micro-detail sharpening & 35mm film grain)",
             value=True,
             key="t2v_cinema_finish",
         )
 
-        with st.expander("Scheduler, Guidance & Seed"):
+        with st.expander("Scheduler, Guidance & Seed", icon=":material/tune:"):
             if "t2v_guidance" in st.session_state:
                 try:
                     if float(st.session_state["t2v_guidance"]) > 6.5:
@@ -2048,9 +2025,9 @@ def _render_t2v_page() -> None:
                 placeholder="Leave blank to auto-apply Wan 2.2 anti-overexposure & artifact filter",
                 key="t2v_neg_prompt",
             )
-            r1, r2 = st.columns([1, 2])
+            r1, r2 = st.columns([1, 2], vertical_alignment="bottom")
             with r1:
-                use_random_seed = st.checkbox(
+                use_random_seed = st.toggle(
                     "Random Seed",
                     value=True,
                     key="t2v_random_seed",
@@ -2077,16 +2054,18 @@ def _render_t2v_page() -> None:
             v_body_type = "auto"
             st.caption("Face Identity & Body Type: controlled by your uploaded/selected reference image.")
 
-        v_prompt_mode = st.radio(
+        v_prompt_mode = st.segmented_control(
             "Video Prompt Mode",
             options=["Video Prompt Builder", "Direct Custom Prompt"],
-            horizontal=True,
+            default="Video Prompt Builder",
+            selection_mode="single",
+            required=True,
             key="t2v_prompt_mode",
         )
 
         if v_prompt_mode == "Video Prompt Builder":
             video_builder_values = _render_video_prompt_builder()
-            video_accurate_mode = st.checkbox(
+            video_accurate_mode = st.toggle(
                 "Smart Video Prompt Accuracy (chronological Wan 2.2 sentences, prioritized custom details & I2V subject protection)",
                 value=True,
                 key="t2v_accurate_prompt_mode",
@@ -2101,12 +2080,11 @@ def _render_t2v_page() -> None:
             st.session_state["_persisted_prompts"]["t2v_prompt"] = video_prompt
 
             st.caption("Quick motion boosters:")
-            m_cols = st.columns(len(VIDEO_MOTION_PRESETS))
-            for idx, (label, suffix) in enumerate(VIDEO_MOTION_PRESETS.items()):
-                with m_cols[idx]:
+            with st.container(horizontal=True):
+                for idx, (label, suffix) in enumerate(VIDEO_MOTION_PRESETS.items()):
                     st.button(
-                        f"+ {label}",
-                        width="stretch",
+                        label,
+                        icon=":material/add:",
                         key=f"t2v_motion_{idx}",
                         on_click=_append_prompt_style,
                         args=("t2v_prompt", suffix),
@@ -2165,12 +2143,11 @@ def _render_t2v_page() -> None:
             st.session_state["_persisted_prompts"]["t2v_prompt"] = video_prompt
 
             st.caption("Quick motion boosters:")
-            m_cols = st.columns(len(VIDEO_MOTION_PRESETS))
-            for idx, (label, suffix) in enumerate(VIDEO_MOTION_PRESETS.items()):
-                with m_cols[idx]:
+            with st.container(horizontal=True):
+                for idx, (label, suffix) in enumerate(VIDEO_MOTION_PRESETS.items()):
                     st.button(
-                        f"+ {label}",
-                        width="stretch",
+                        label,
+                        icon=":material/add:",
                         key=f"t2v_motion_{idx}",
                         on_click=_append_prompt_style,
                         args=("t2v_prompt", suffix),
@@ -2188,11 +2165,7 @@ def _render_t2v_page() -> None:
                 neg_prompt = merge_negative_prompts(neg_prompt, v_body_neg)
 
         if final_video_prompt:
-            escaped_v_prompt = html.escape(final_video_prompt)
-            st.markdown(
-                f'<div class="prompt-preview"><span class="prompt-preview-label">VIDEO PROMPT</span>{escaped_v_prompt}</div>',
-                unsafe_allow_html=True,
-            )
+            _render_prompt_preview("VIDEO PROMPT", final_video_prompt)
             v_tok = estimate_prompt_tokens(strip_prompt_weights(final_video_prompt))
             if v_prompt_mode == "Direct Custom Prompt":
                 v_mode_note = "Direct literal video prompt"
@@ -2211,6 +2184,7 @@ def _render_t2v_page() -> None:
         vj_now = video_job_manager.get_status()
         gen_video_btn = st.button(
             "Generate Video",
+            icon=":material/movie:",
             type="primary",
             width="stretch",
             disabled=(vj_now.status == "running"),
@@ -2283,26 +2257,31 @@ def _render_video_gallery_grid(saved_videos: list[Path], key_prefix: str) -> Non
         )
         return
 
-    vcols = st.columns(2)
+    grid = st.grid(2, border=True)
     for idx, vid_path in enumerate(saved_videos):
-        vid_bytes = vid_path.read_bytes()
-        size_mb = len(vid_bytes) / (1024 * 1024)
-        with vcols[idx % 2]:
-            st.video(vid_bytes)
+        try:
+            size_mb = vid_path.stat().st_size / (1024 * 1024)
+        except OSError:
+            continue
+        with grid.cell():
+            st.video(str(vid_path), alt=f"Saved generated video {vid_path.name}")
             st.caption(f"{vid_path.name} · {size_mb:.1f} MB")
             v1, v2, v3, v4 = st.columns(4)
             with v1:
                 st.download_button(
                     "Save",
-                    data=vid_bytes,
+                    icon=":material/download:",
+                    data=vid_path.read_bytes,
                     file_name=vid_path.name,
                     mime="video/mp4",
+                    on_click="ignore",
                     width="stretch",
                     key=f"{key_prefix}_vdl_{idx}_{vid_path.name}",
                 )
             with v2:
                 st.button(
                     "Continue",
+                    icon=":material/fast_forward:",
                     width="stretch",
                     key=f"{key_prefix}_vcont_{idx}_{vid_path.name}",
                     on_click=_send_video_frame_to_t2v,
@@ -2311,6 +2290,7 @@ def _render_video_gallery_grid(saved_videos: list[Path], key_prefix: str) -> Non
             with v3:
                 st.button(
                     "Remix",
+                    icon=":material/auto_fix_high:",
                     width="stretch",
                     key=f"{key_prefix}_vremix_{idx}_{vid_path.name}",
                     on_click=_send_video_frame_to_i2i,
@@ -2319,6 +2299,7 @@ def _render_video_gallery_grid(saved_videos: list[Path], key_prefix: str) -> Non
             with v4:
                 if st.button(
                     "Delete",
+                    icon=":material/delete:",
                     width="stretch",
                     key=f"{key_prefix}_vdel_{idx}_{vid_path.name}",
                 ):
@@ -2328,12 +2309,16 @@ def _render_video_gallery_grid(saved_videos: list[Path], key_prefix: str) -> Non
 
 def _render_video_gallery_page() -> None:
     saved_videos = _list_saved_videos()
-    h_col, btn_col = st.columns([3, 1])
+    h_col, btn_col = st.columns([3, 1], vertical_alignment="bottom")
     with h_col:
-        st.subheader(f"Generated Video Gallery ({len(saved_videos)})")
+        st.subheader(
+            f"Generated Video Gallery ({len(saved_videos)})",
+            icon=":material/video_library:",
+        )
     with btn_col:
         st.button(
-            "New Video →",
+            "New Video",
+            icon=":material/movie:",
             type="primary",
             width="stretch",
             key="vgal_new_video_btn",
@@ -2352,62 +2337,79 @@ def _render_gallery_page() -> None:
     saved_videos = _list_saved_videos()
     img_tab, vid_tab = st.tabs(
         [
-            f"Generated Images ({len(saved_images)})",
-            f"Generated Videos ({len(saved_videos)})",
-        ]
+            f":material/photo_library: Generated Images ({len(saved_images)})",
+            f":material/video_library: Generated Videos ({len(saved_videos)})",
+        ],
+        on_change="rerun",
     )
 
-    with img_tab:
-        if not saved_images:
-            st.caption("No generated images saved yet.")
-        else:
-            cols = st.columns(3)
-            for idx, img_path in enumerate(saved_images):
-                img_bytes = img_path.read_bytes()
-                with cols[idx % 3]:
-                    st.image(img_bytes, caption=img_path.name, width="stretch")
-                    b1, b2, b3, b4 = st.columns(4)
-                    with b1:
-                        st.download_button(
-                            "Save",
-                            data=img_bytes,
-                            file_name=img_path.name,
-                            mime="image/png",
-                            width="stretch",
-                            key=f"gal_dl_{idx}_{img_path.name}",
+    if img_tab.open:
+        with img_tab:
+            if not saved_images:
+                st.caption("No generated images saved yet.")
+            else:
+                grid = st.grid(3, border=True)
+                for idx, img_path in enumerate(saved_images):
+                    try:
+                        thumb = _make_thumbnail_bytes(
+                            str(img_path), img_path.stat().st_mtime, max_size=512
                         )
-                    with b2:
-                        st.button(
-                            "Remix",
+                    except Exception:
+                        continue
+                    with grid.cell():
+                        st.image(
+                            thumb,
+                            caption=img_path.name,
+                            alt=f"Saved generated image {img_path.name}",
                             width="stretch",
-                            key=f"gal_remix_{idx}_{img_path.name}",
-                            on_click=_send_image_to_i2i,
-                            args=(_to_png_bytes(img_bytes), img_path.name),
                         )
-                    with b3:
-                        st.button(
-                            "Video",
-                            width="stretch",
-                            key=f"gal_video_{idx}_{img_path.name}",
-                            on_click=_send_image_to_t2v,
-                            args=(_to_png_bytes(img_bytes), img_path.name),
-                        )
-                    with b4:
-                        if st.button(
-                            "Delete",
-                            width="stretch",
-                            key=f"gal_del_{idx}_{img_path.name}",
-                        ):
-                            img_path.unlink(missing_ok=True)
-                            st.rerun()
+                        b1, b2, b3, b4 = st.columns(4)
+                        with b1:
+                            st.download_button(
+                                "Save",
+                                icon=":material/download:",
+                                data=img_path.read_bytes,
+                                file_name=img_path.name,
+                                mime="image/png",
+                                on_click="ignore",
+                                width="stretch",
+                                key=f"gal_dl_{idx}_{img_path.name}",
+                            )
+                        with b2:
+                            st.button(
+                                "Remix",
+                                icon=":material/auto_fix_high:",
+                                width="stretch",
+                                key=f"gal_remix_{idx}_{img_path.name}",
+                                on_click=_send_image_path_to_i2i,
+                                args=(str(img_path),),
+                            )
+                        with b3:
+                            st.button(
+                                "Video",
+                                icon=":material/movie:",
+                                width="stretch",
+                                key=f"gal_video_{idx}_{img_path.name}",
+                                on_click=_send_image_path_to_t2v,
+                                args=(str(img_path),),
+                            )
+                        with b4:
+                            if st.button(
+                                "Delete",
+                                icon=":material/delete:",
+                                width="stretch",
+                                key=f"gal_del_{idx}_{img_path.name}",
+                            ):
+                                img_path.unlink(missing_ok=True)
+                                st.rerun()
 
-    with vid_tab:
-        _render_video_gallery_grid(saved_videos, key_prefix="gal")
+    if vid_tab.open:
+        with vid_tab:
+            _render_video_gallery_grid(saved_videos, key_prefix="gal")
 
 
 def main() -> None:
     _init_session_state()
-    st.markdown(STUDIO_CSS, unsafe_allow_html=True)
 
     st.title("Local AI Image Studio")
 
@@ -2421,58 +2423,47 @@ def main() -> None:
         if v_key not in VIDEO_MODEL_SPECS:
             v_key = avail_v[0]
         v_info = get_video_model_disk_info(v_key)
-        dot_cls = (
-            "status-dot status-dot-green"
-            if v_info["cached"]
-            else "status-dot status-dot-amber"
-        )
+        is_cached = bool(v_info["cached"])
         cache_txt = (
             f"Cached · {v_info['disk_gb']:.2f} GB"
-            if v_info["cached"]
+            if is_cached
             else v_info["status"].capitalize()
         )
         engine_label = get_video_engine_label(v_key)
-        model_label = html.escape(VIDEO_MODEL_SPECS[v_key]["label"])
+        model_label = VIDEO_MODEL_SPECS[v_key]["label"]
     else:
         info = get_model_disk_info(model_key)
-        dot_cls = (
-            "status-dot status-dot-green"
-            if info["cached"]
-            else "status-dot status-dot-amber"
-        )
+        is_cached = bool(info["cached"])
         cache_txt = (
             f"Cached · {info['disk_gb']:.2f} GB"
-            if info["cached"]
+            if is_cached
             else info["status"].capitalize()
         )
         engine_label = get_engine_label(model_key)
-        model_label = html.escape(MODEL_SPECS[model_key]["label"])
+        model_label = MODEL_SPECS[model_key]["label"]
 
-    st.markdown(
-        f"""
-        <div class="status-strip">
-          <span><span class="{dot_cls}"></span> {model_label}</span>
-          <span class="status-sep">|</span>
-          <span>{cache_txt}</span>
-          <span class="status-sep">|</span>
-          <span>{engine_label}</span>
-          <span class="status-sep">|</span>
-          <span>Offline Local</span>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.badge(
+            model_label,
+            icon=":material/check_circle:" if is_cached else ":material/schedule:",
+            color="green" if is_cached else "orange",
+        )
+        st.badge(cache_txt, icon=":material/hard_drive:", color="gray")
+        st.badge(engine_label, icon=":material/bolt:", color="blue")
+        st.badge("Offline local", icon=":material/cloud_off:", color="gray")
 
     if tel["low_power_mode"]:
         st.warning(
-            "⚡ **macOS Low Power Mode is ON** (yellow battery icon in menu bar) — "
-            "this throttles your 38-core GPU. Turn off Low Power Mode in **System Settings → Battery** "
-            "or plug in power for maximum speed!"
+            "Low Power Mode throttles GPU performance. Turn it off in **System Settings → Battery** "
+            "or plug in power for maximum speed.",
+            title="macOS Low Power Mode is on",
+            icon=":material/battery_alert:",
         )
 
     active_page = st.segmented_control(
         "Navigation",
         options=PAGES,
+        format_func=lambda p: PAGE_LABELS.get(p, p),
         selection_mode="single",
         required=True,
         label_visibility="collapsed",

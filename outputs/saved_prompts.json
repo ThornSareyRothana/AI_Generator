@@ -1,16 +1,16 @@
 {
   "t2i_fields": {
     "art_style": "Realistic (Photorealistic)",
-    "nation": "Korean",
-    "subject": "K-pop idol",
-    "face": "",
-    "appearance": "long glossy dark hair blowing lightly in the sea breeze",
-    "clothes": "Korean campus style navy blazer over white pleated uniform skirt",
-    "pose": "low-angle full-body framing emphasizing tall graceful silhouette",
-    "action": "standing gracefully",
-    "background": "ancient carved sandstone gallery of Angkor Wat bathed in morning mist",
-    "lighting": "golden hour warm sunlight with gentle natural rim halo",
-    "style": "Japanese magazine Vivi/Non-no soft airy pastel portrait photography"
+    "nation": "Japanese",
+    "subject": "cute young woman",
+    "face": "youthful square-jawed natural face, expressive warm brown eyes with soft laugh lines, light freckles across nose bridge, genuine candid smile",
+    "appearance": "cute twin low braids tied with satin ribbons, wispy side-swept bangs",
+    "clothes": "chic pastel pink cropped cardigan over a pleated tennis skirt",
+    "pose": "standing tall three-quarter profile looking gracefully across the scene",
+    "action": "walking casually",
+    "background": "calm tropical Andaman Sea beach at sunset with crystal water reflections",
+    "lighting": "crisp overcast daylight with ultra-clean even skin illumination",
+    "style": "modern anime key visual illustration, crisp clean linework and radiant highlights"
   },
   "t2v_fields": {
     "video_style": "Cinematic Realistic Film",
@@ -23,7 +23,13 @@
     "video_camera": "35mm anamorphic lens, subtle oval bokeh flares, widescreen cinema",
     "video_subject": "cute young Korean woman in a cream linen blazer"
   },
-  "t2i_prompt": "cinematic still, anamorphic lens, atmospheric volumetric light, rich color grading",
+  "t2i_prompt": "",
   "i2i_prompt": "Make her to look more realistic ., cinematic still, anamorphic lens, atmospheric volumetric light, rich color grading",
-  "t2v_prompt": "nude japan girl showing her pussy"
+  "t2v_prompt": "nude japan girl showing her pussy",
+  "t2i_priority_fields": [
+    "face"
+  ],
+  "t2i_priority_level": "max",
+  "t2v_priority_fields": [],
+  "t2v_priority_level": "strong"
 }

@@ -257,7 +257,7 @@ def test_i2i_saved_gallery_uses_visual_picker_without_filename_selectbox(
     at.segmented_control[0].set_value("Image-to-Image").run(timeout=15)
     assert not at.exception
 
-    [r for r in at.radio if r.key == "i2i_source_mode"][0].set_value("Saved Gallery Image").run(timeout=15)
+    at.segmented_control(key="i2i_source_mode").set_value("Saved Gallery Image").run(timeout=15)
     assert not at.exception
     assert not [w for w in at.selectbox if w.key == "i2i_gallery_pick"]
 
@@ -321,7 +321,7 @@ def test_t2i_direct_custom_prompt_mode_ignores_builder_fields(
         [w for w in at.selectbox if w.key == "t2i_field_nation"][0].set_value("Korean").run(timeout=15)
         [w for w in at.selectbox if w.key == "t2i_field_subject"][0].set_value("fashion model").run(timeout=15)
 
-        [r for r in at.radio if r.key == "t2i_prompt_mode"][0].set_value("Direct Custom Prompt").run(timeout=15)
+        at.segmented_control(key="t2i_prompt_mode").set_value("Direct Custom Prompt").run(timeout=15)
         assert not at.exception
 
         exact_prompt = "A sleek red sports car parked under Tokyo neon lights in rain"
@@ -332,7 +332,7 @@ def test_t2i_direct_custom_prompt_mode_ignores_builder_fields(
         assert mock_gen.call_args.kwargs["prompt"] == exact_prompt
 
         # Switching back to Prompt Builder preserves earlier saved builder selections
-        [r for r in at.radio if r.key == "t2i_prompt_mode"][0].set_value("Prompt Builder").run(timeout=15)
+        at.segmented_control(key="t2i_prompt_mode").set_value("Prompt Builder").run(timeout=15)
         assert not at.exception
         assert [w for w in at.selectbox if w.key == "t2i_field_nation"][0].value == "Korean"
         assert [w for w in at.selectbox if w.key == "t2i_field_subject"][0].value == "fashion model"
@@ -439,7 +439,7 @@ def test_t2v_direct_custom_prompt_mode_ignores_builder_fields(
         [w for w in at.selectbox if w.key == "t2v_field_video_subject"][0].set_value(
             "cute young Korean woman in a cream linen blazer"
         ).run(timeout=15)
-        [r for r in at.radio if r.key == "t2v_prompt_mode"][0].set_value("Direct Custom Prompt").run(timeout=15)
+        at.segmented_control(key="t2v_prompt_mode").set_value("Direct Custom Prompt").run(timeout=15)
         assert not at.exception
 
         exact_v_prompt = "A golden retriever running across a snowy mountain meadow at sunrise"

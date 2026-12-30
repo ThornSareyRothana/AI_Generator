@@ -4,4 +4,19 @@ primaryColor = "#D9822B"
 backgroundColor = "#111214"
 secondaryBackgroundColor = "#18191C"
 textColor = "#EAEAEF"
+borderColor = "#27292F"
 font = "sans serif"
+baseRadius = "0.5rem"
+buttonRadius = "0.45rem"
+showWidgetBorder = true
+showSidebarBorder = true
+paddingTop = "2rem"
+paddingBottom = "2.5rem"
+headingFontSizes = ["1.8rem", "1.35rem", "1.1rem", "0.98rem"]
+headingFontWeights = [650, 600, 600, 600]
+
+[theme.sidebar]
+backgroundColor = "#151619"
+secondaryBackgroundColor = "#1C1D22"
+textColor = "#EAEAEF"
+borderColor = "#26272B"
