@@ -666,3 +666,52 @@ def test_detailed_prompt_conflict_resolvers_image_and_video() -> None:
     assert cur_v["video_subject"] == ""
     assert cur_v["video_camera"] == ""
     assert cur_v["camera_movement"] in prompt_builder.VIDEO_FIELD_OPTIONS["camera_movement"]
+
+
+def test_full_body_framing_accuracy_rewrites_portraits_and_detects_conflicts() -> None:
+    raw = (
+        "Photorealistic photograph of a Japanese university student, resting chin lightly in one hand at a cafe table. "
+        "Japanese magazine Vivi/Non-no soft airy pastel portrait photography, 85mm f/1.4."
+    )
+    full = prompt_builder.apply_body_type_to_prompt(
+        raw, body_type="full_body", model_key="z-image-turbo-4bit"
+    )
+    assert full.startswith("Full-body wide shot from head to toe")
+    assert "28mm lens" in full
+    assert "shoes resting on the ground" in full
+    assert "footwear completely visible" in full
+    assert "portrait photography" not in full.lower()
+    assert "85mm" not in full.lower()
+
+    # Face diversity MUST inject AFTER the subject sentence, NOT between framing lead and subject
+    faced = prompt_builder.apply_face_diversity_to_prompt(
+        full, face_seed=104729, mode="auto", model_key="z-image-turbo-4bit"
+    )
+    assert faced.index("Japanese university student") < faced.index("Distinct individual facial features:")
+
+    # DreamShaper 8 Full Body uses weighted wide-angle head-to-toe clause
+    ds_full = prompt_builder.apply_body_type_to_prompt(
+        raw, body_type="full_body", model_key="dreamshaper-8"
+    )
+    assert ds_full.startswith("full body wide shot, head to toe")
+    assert ":1.35)" in ds_full
+
+    # Detects all 4 Full Body conflicts (table pose, portrait camera, face priority, square canvas)
+    fb_conflicts = prompt_builder.detect_prompt_conflicts_detailed(
+        {
+            "art_style": "Realistic (Photorealistic)",
+            "pose": "resting chin lightly in one hand at a cafe table",
+            "style": "Japanese magazine Vivi/Non-no soft airy pastel portrait photography",
+        },
+        priority_fields=["face"],
+        body_type="full_body",
+        width=1024,
+        height=1024,
+    )
+    conflict_ids = {c["id"] for c in fb_conflicts}
+    assert {
+        "full_body_vs_closeup_pose",
+        "full_body_vs_portrait_camera",
+        "full_body_vs_face_priority",
+        "full_body_vs_aspect_ratio",
+    }.issubset(conflict_ids)

@@ -1188,12 +1188,13 @@ def apply_face_diversity_to_prompt(
 
     stylized = is_stylized_prompt(clean, art_style=art_style)
     is_clip = model_key == "dreamshaper-8"
+    is_wide_full_body = bool(_FULL_BODY_CONFLICT_RE.search(clean))
     descriptor = build_unique_face_descriptor(
         face_seed,
         gender=gender,
         existing_prompt=clean,
-        stylized=stylized,
-        compact=is_clip,
+        stylized=stylized or is_wide_full_body,
+        compact=is_clip or is_wide_full_body,
     )
     if not descriptor:
         return clean
@@ -1204,12 +1205,15 @@ def apply_face_diversity_to_prompt(
             return f"{clean.rstrip(', ')}, {descriptor}"
         return ", ".join([*parts[:2], descriptor, *parts[2:]])
 
-    # For LLM/T5/UMT5 models (Z-Image Turbo, FLUX.1, Wan 2.2), inject right after Sentence 1
-    # so Subject + Action keep top attention while facial geometry locks in early.
+    # For LLM/T5/UMT5 models (Z-Image Turbo, FLUX.1, Wan 2.2), inject right after the subject sentence
+    # (skipping any prepended Full-body / Half-body framing lead sentence so Subject stays ahead of Face).
     face_sentence = f"Distinct individual facial features: {descriptor}."
-    period_match = re.search(r"\.\s+", clean)
-    if period_match:
-        split_at = period_match.end()
+    sent_breaks = [m.end() for m in re.finditer(r"\.\s+", clean)]
+    if sent_breaks:
+        is_framing_lead = bool(
+            re.match(r"^(full[- ]body wide shot|half[- ]body medium portrait)\b", clean, re.IGNORECASE)
+        )
+        split_at = sent_breaks[1] if (is_framing_lead and len(sent_breaks) >= 2) else sent_breaks[0]
         lead = clean[:split_at].rstrip()
         rest = clean[split_at:].lstrip()
         return f"{lead} {face_sentence} {rest}".strip()
@@ -1221,15 +1225,44 @@ def apply_face_diversity_to_prompt(
 
 _HALF_BODY_CONFLICT_RE = re.compile(
     r"\b("
-    r"half[- ]body|waist[- ]up|upper[- ]body|bust shot|headshot|"
-    r"medium close[- ]up|extreme close[- ]up|close[- ]up portrait|close[- ]up"
+    r"half[- ]body|waist[- ]up|upper[- ]body|bust shot|headshot|chest[- ]up|shoulder[- ]up|"
+    r"medium close[- ]up|extreme close[- ]up|close[- ]up portrait|tight portrait|close[- ]up|selfie"
     r")\b",
+    re.IGNORECASE,
+)
+
+_TELEPHOTO_PORTRAIT_RE = re.compile(
+    r"\b("
+    r"(?:85|105|135|200)\s*mm(?:\s*f/\d+(?:\.\d+)?)?|"
+    r"telephoto\s+portrait|telephoto\s+lens|macro\s+lens"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PORTRAIT_WORD_REWRITE_RE = re.compile(
+    r"\b(portrait\s+photography|portrait\s+photo|editorial\s+portrait|studio\s+portrait|pastel\s+portrait|beauty\s+portrait)\b",
     re.IGNORECASE,
 )
 
 _FULL_BODY_CONFLICT_RE = re.compile(
     r"\b("
     r"full[- ]body|head[- ]to[- ]toe|full[- ]length|entire body|standing head to toe"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_TABLE_OR_CLOSEUP_POSE_RE = re.compile(
+    r"\b("
+    r"cafe table|wooden table|at a table|dining table|desk|counter|bar stool|"
+    r"resting chin|chin in (?:one |her |his )?hand|close[- ]up|selfie|half[- ]body|waist[- ]up|bust shot|headshot"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PORTRAIT_LENS_OR_STYLE_RE = re.compile(
+    r"\b("
+    r"portrait\s+photography|portrait\s+photo|editorial\s+portrait|studio\s+portrait|pastel\s+portrait|"
+    r"85\s*mm|105\s*mm|135\s*mm|200\s*mm|telephoto|macro|headshot|close[- ]up"
     r")\b",
     re.IGNORECASE,
 )
@@ -1241,7 +1274,7 @@ def apply_body_type_to_prompt(
     *,
     model_key: str = "z-image-turbo-4bit",
 ) -> str:
-    """Enforces Full Body or Half Body framing at the front of a prompt and clears conflicting cues."""
+    """Enforces Full Body or Half Body framing with concrete camera distance & lower-body anchors."""
     clean = (prompt or "").strip()
     if not clean or body_type == "auto":
         return clean
@@ -1252,6 +1285,8 @@ def apply_body_type_to_prompt(
 
     if body_type == "full_body":
         cleaned = _HALF_BODY_CONFLICT_RE.sub("", clean)
+        cleaned = _TELEPHOTO_PORTRAIT_RE.sub("", cleaned)
+        cleaned = _PORTRAIT_WORD_REWRITE_RE.sub("full-length photography", cleaned)
     else:
         cleaned = _FULL_BODY_CONFLICT_RE.sub("", clean)
 
@@ -1262,6 +1297,7 @@ def apply_body_type_to_prompt(
     cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,")
     cleaned = re.sub(r"\s+([.,!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)
     if not cleaned:
         cleaned = clean
 
@@ -1269,28 +1305,42 @@ def apply_body_type_to_prompt(
     if body_type == "full_body":
         if is_clip:
             return (
-                f"full body wide shot, head to toe, entire standing figure visible including legs and footwear, "
+                "full body wide shot, head to toe, "
+                "(28mm wide-angle full-length photograph from afar, entire figure visible including legs, footwear, and ground beneath feet:1.35), "
                 f"{cleaned}"
             )
+        body_core = cleaned if cleaned.endswith((".", "!", "?")) else f"{cleaned}."
         return (
-            "Full-body wide shot from head to toe showing the entire figure including legs and footwear, "
-            f"with clear framing space above head and below feet. {cleaned}"
+            "Full-body wide shot from head to toe, photographed from several meters back on a wide 28mm lens "
+            "capturing the entire person from top of head down to shoes resting on the ground. "
+            f"{body_core} "
+            "Full-length wide environmental framing with generous headroom above, both legs and footwear completely visible, "
+            "and the floor or ground clearly shown beneath the feet."
         )
 
     if is_clip:
-        return f"half body portrait, waist up medium shot, upper body framing, {cleaned}"
+        return (
+            "half body portrait, waist up medium shot, "
+            "(upper body waist-up framing:1.25), "
+            f"{cleaned}"
+        )
+    body_core = cleaned if cleaned.endswith((".", "!", "?")) else f"{cleaned}."
     return (
         "Half-body medium portrait shot framed from the waist up, "
-        f"showing clear facial detail and upper-body outfit. {cleaned}"
+        f"showing clear facial detail and upper-body outfit. {body_core} "
+        "Clean waist-up medium framing with natural depth and crisp focus."
     )
 
 
 def build_body_type_negative_prompt(body_type: str = "auto") -> str:
     """Returns auto negative terms that prevent framing drift for Full Body / Half Body."""
     if body_type == "full_body":
-        return "cropped feet, cropped legs, cut off limbs, close-up, headshot, waist-up, half-body"
+        return (
+            "cropped feet, cropped legs, cut off limbs, cut off ankles, missing feet, "
+            "close-up, tight portrait, headshot, waist-up, half-body, bust shot"
+        )
     if body_type == "half_body":
-        return "full body, distant full figure, head to toe, feet visible"
+        return "full body, distant full figure, head to toe, feet visible, wide distant shot"
     return ""
 
 
@@ -1436,11 +1486,22 @@ def apply_conflict_fix_to_values(
     return updated_fields, updated_extra
 
 
+_FULL_BODY_STANDING_POSE_FALLBACK = (
+    "relaxed full-body contrapposto stance with weight shifted gently onto one hip"
+)
+_WIDE_FULL_BODY_CAMERA_FALLBACK = (
+    "Leica Q3 28mm f/1.7 candid documentary sharpness, organic micro-contrast"
+)
+
+
 def detect_prompt_conflicts_detailed(
     fields: dict[str, str],
     extra_prompt: str = "",
     *,
     priority_fields: list[str] | tuple[str, ...] | None = None,
+    body_type: str = "auto",
+    width: int | None = None,
+    height: int | None = None,
 ) -> list[dict[str, Any]]:
     """Detects Text-to-Image builder conflicts along with 1-click resolution actions."""
     clean = {k: (v or "").strip() for k, v in fields.items()}
@@ -1598,6 +1659,119 @@ def detect_prompt_conflicts_detailed(
             }
         )
 
+    if body_type == "full_body":
+        pose_val = clean.get("pose", "")
+        action_val = clean.get("action", "")
+        pose_blocks = bool(_TABLE_OR_CLOSEUP_POSE_RE.search(pose_val))
+        action_blocks = bool(_TABLE_OR_CLOSEUP_POSE_RE.search(action_val))
+        if pose_blocks or action_blocks:
+            updates: dict[str, str] = {"pose": _FULL_BODY_STANDING_POSE_FALLBACK}
+            if action_blocks:
+                updates["action"] = ""
+            conflicts.append(
+                {
+                    "id": "full_body_vs_closeup_pose",
+                    "message": (
+                        "Body Type is Full Body, but Pose/Action describes a table or close-up pose "
+                        "that hides the legs and forces a waist-up crop."
+                    ),
+                    "fixes": [
+                        {
+                            "id": "switch_full_body_pose",
+                            "label": "Switch Pose → Full-Body Standing",
+                            "icon": ":material/accessibility_new:",
+                            "field_updates": updates,
+                        },
+                        {
+                            "id": "switch_body_half",
+                            "label": "Switch Body Type → Half Body",
+                            "icon": ":material/crop_portrait:",
+                            "field_updates": {},
+                            "state_updates": {"body_type": "half_body"},
+                        },
+                    ],
+                }
+            )
+
+        if style_txt and _PORTRAIT_LENS_OR_STYLE_RE.search(style_txt):
+            conflicts.append(
+                {
+                    "id": "full_body_vs_portrait_camera",
+                    "message": (
+                        "Body Type is Full Body, but Camera & Finish specifies portrait/telephoto framing "
+                        "(e.g. portrait photography or 85mm/135mm lens), which zooms in toward the upper body."
+                    ),
+                    "fixes": [
+                        {
+                            "id": "use_wide_28mm_camera",
+                            "label": "Use 28mm Wide Full-Length Camera",
+                            "icon": ":material/photo_camera:",
+                            "field_updates": {"style": _WIDE_FULL_BODY_CAMERA_FALLBACK},
+                        },
+                        {
+                            "id": "clear_portrait_camera",
+                            "label": "Clear Camera & Finish",
+                            "icon": ":material/clear:",
+                            "field_updates": {"style": ""},
+                        },
+                    ],
+                }
+            )
+
+        if "face" in prio_set:
+            conflicts.append(
+                {
+                    "id": "full_body_vs_face_priority",
+                    "message": (
+                        "High Priority on Face pulls the camera into a close-up portrait and competes "
+                        "with Full Body head-to-toe framing."
+                    ),
+                    "fixes": [
+                        {
+                            "id": "remove_face_priority",
+                            "label": "Remove Face from High Priority",
+                            "icon": ":material/star_border:",
+                            "field_updates": {},
+                            "state_updates": {"remove_priority": ["face"]},
+                        },
+                        {
+                            "id": "switch_body_half_for_face",
+                            "label": "Switch Body Type → Half Body",
+                            "icon": ":material/crop_portrait:",
+                            "field_updates": {},
+                            "state_updates": {"body_type": "half_body"},
+                        },
+                    ],
+                }
+            )
+
+        if width is not None and height is not None and int(height) <= int(width):
+            conflicts.append(
+                {
+                    "id": "full_body_vs_aspect_ratio",
+                    "message": (
+                        f"Body Type is Full Body, but the canvas ({width}x{height}) is square/landscape — "
+                        "a tall vertical portrait canvas (3:4 or 9:16) fits head-to-toe figures far more accurately."
+                    ),
+                    "fixes": [
+                        {
+                            "id": "switch_aspect_3_4",
+                            "label": "Switch Canvas → 3:4 Portrait (768x1024)",
+                            "icon": ":material/aspect_ratio:",
+                            "field_updates": {},
+                            "state_updates": {"aspect_preset": "3:4 Portrait (768x1024)"},
+                        },
+                        {
+                            "id": "switch_aspect_9_16",
+                            "label": "Switch Canvas → 9:16 Portrait (720x1280)",
+                            "icon": ":material/stay_current_portrait:",
+                            "field_updates": {},
+                            "state_updates": {"aspect_preset": "9:16 Portrait (720x1280)"},
+                        },
+                    ],
+                }
+            )
+
     return conflicts
 
 
@@ -1606,12 +1780,20 @@ def detect_prompt_conflicts(
     extra_prompt: str = "",
     *,
     priority_fields: list[str] | tuple[str, ...] | None = None,
+    body_type: str = "auto",
+    width: int | None = None,
+    height: int | None = None,
 ) -> list[str]:
     """Detects contradictory Text-to-Image builder settings that hurt prompt accuracy."""
     return [
         c["message"]
         for c in detect_prompt_conflicts_detailed(
-            fields, extra_prompt, priority_fields=priority_fields
+            fields,
+            extra_prompt,
+            priority_fields=priority_fields,
+            body_type=body_type,
+            width=width,
+            height=height,
         )
     ]
 
@@ -2587,6 +2769,9 @@ def detect_video_prompt_conflicts_detailed(
     extra_prompt: str = "",
     *,
     is_i2v: bool = False,
+    body_type: str = "auto",
+    width: int | None = None,
+    height: int | None = None,
 ) -> list[dict[str, Any]]:
     """Detects Video Prompt Builder conflicts along with 1-click resolution actions."""
     clean = {k: (v or "").strip() for k, v in fields.items()}
@@ -2758,6 +2943,57 @@ def detect_video_prompt_conflicts_detailed(
             }
         )
 
+    if body_type == "full_body" and not is_i2v:
+        if v_cam and _PORTRAIT_LENS_OR_STYLE_RE.search(v_cam):
+            conflicts.append(
+                {
+                    "id": "video_full_body_vs_portrait_lens",
+                    "message": (
+                        "Body Type is Full Body, but Camera & Lens specifies a tight portrait/telephoto lens "
+                        "(e.g. 85mm/135mm), which crops out legs and footwear."
+                    ),
+                    "fixes": [
+                        {
+                            "id": "clear_video_portrait_lens",
+                            "label": "Clear Camera & Lens",
+                            "icon": ":material/clear:",
+                            "field_updates": {"video_camera": ""},
+                        },
+                        {
+                            "id": "switch_v_body_half",
+                            "label": "Switch Body Type → Half Body",
+                            "icon": ":material/crop_portrait:",
+                            "field_updates": {},
+                            "state_updates": {"body_type": "half_body"},
+                        },
+                    ],
+                }
+            )
+        if width is not None and height is not None and int(height) <= int(width):
+            target_v_preset = (
+                "9:16 HD 720p Portrait (704x1280)"
+                if int(width) * int(height) >= 1280 * 704
+                else "9:16 Vertical (480x832)"
+            )
+            conflicts.append(
+                {
+                    "id": "video_full_body_vs_aspect",
+                    "message": (
+                        f"Body Type is Full Body, but video resolution ({width}x{height}) is landscape/square — "
+                        "9:16 vertical framing captures head-to-toe figures far more reliably."
+                    ),
+                    "fixes": [
+                        {
+                            "id": "switch_v_aspect_vertical",
+                            "label": f"Switch Resolution → {target_v_preset}",
+                            "icon": ":material/stay_current_portrait:",
+                            "field_updates": {},
+                            "state_updates": {"video_aspect_preset": target_v_preset},
+                        }
+                    ],
+                }
+            )
+
     return conflicts
 
 
@@ -2766,12 +3002,20 @@ def detect_video_prompt_conflicts(
     extra_prompt: str = "",
     *,
     is_i2v: bool = False,
+    body_type: str = "auto",
+    width: int | None = None,
+    height: int | None = None,
 ) -> list[str]:
     """Detects contradictory Video Prompt Builder settings that degrade Wan 2.2 accuracy."""
     return [
         c["message"]
         for c in detect_video_prompt_conflicts_detailed(
-            fields, extra_prompt, is_i2v=is_i2v
+            fields,
+            extra_prompt,
+            is_i2v=is_i2v,
+            body_type=body_type,
+            width=width,
+            height=height,
         )
     ]
 
@@ -3328,6 +3572,24 @@ def build_priority_negative_prompt(
     return merge_negative_prompts(*terms)
 
 
+def _distill_repeat_clause(clause: str, max_words: int = 12) -> str:
+    """Keeps closing 'Must clearly show' reminders crisp so long clauses don't bloat tokens."""
+    clean = (clause or "").strip().strip(",.")
+    words = clean.split()
+    if len(words) <= max_words:
+        return clean
+    parts = [p.strip() for p in clean.split(",") if p.strip()]
+    kept: list[str] = []
+    total = 0
+    for part in parts:
+        w = len(part.split())
+        if kept and total + w > max_words:
+            break
+        kept.append(part)
+        total += w
+    return ", ".join(kept) if kept else " ".join(words[:max_words])
+
+
 def _priority_reinforcement_sentence(
     keys: list[str],
     nouns: dict[str, str],
@@ -3346,7 +3608,7 @@ def _priority_reinforcement_sentence(
             joined = ", ".join(labels[:-1]) + f" and {labels[-1]}"
         sentences.append(f"Accurately render the exact specified {joined}")
     if level.get("repeat"):
-        clauses = [c for c in must_have_clauses if c]
+        clauses = [_distill_repeat_clause(c) for c in must_have_clauses if c]
         if clauses:
             sentences.append(_capitalize_sentence(f"Must clearly show: {'; '.join(clauses)}"))
     return sentences

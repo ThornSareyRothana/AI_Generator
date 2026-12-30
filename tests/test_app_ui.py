@@ -853,3 +853,33 @@ def test_t2i_and_t2v_conflict_resolver_buttons_fix_conflicts_in_one_click(
     assert not at.exception
     assert not [b for b in at.button if (b.key or "").startswith("t2v_fix_")]
     assert at.session_state["t2v_field_video_camera"] is None
+
+
+def test_t2i_full_body_conflicts_auto_fix_switches_pose_camera_priority_and_aspect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved_path = tmp_path / "full_body_fix.json"
+    monkeypatch.setenv("STUDIO_SAVED_PROMPTS_PATH", str(saved_path))
+
+    at = AppTest.from_file(APP_PATH)
+    at.run(timeout=15)
+    assert not at.exception
+
+    table_pose = next(o for o in prompt_builder.FIELD_OPTIONS["pose"] if "cafe table" in o.lower())
+    portrait_style = next(
+        o for o in prompt_builder.FIELD_OPTIONS["style"] if "portrait photography" in o.lower()
+    )
+    [w for w in at.selectbox if w.key == "t2i_body_type"][0].set_value("full_body").run(timeout=15)
+    [w for w in at.selectbox if w.key == "t2i_field_pose"][0].set_value(table_pose).run(timeout=15)
+    [w for w in at.selectbox if w.key == "t2i_field_style"][0].set_value(portrait_style).run(timeout=15)
+    [w for w in at.multiselect if w.key == "t2i_priority_fields"][0].select("face").run(timeout=15)
+
+    fix_all = [b for b in at.button if b.key == "t2i_fix_all_conflicts"][0]
+    fix_all.click().run(timeout=15)
+    assert not at.exception
+    assert not [b for b in at.button if (b.key or "").startswith("t2i_fix_")]
+    assert "full-body" in (at.session_state["t2i_field_pose"] or "").lower()
+    assert "28mm" in (at.session_state["t2i_field_style"] or "").lower()
+    assert "face" not in (at.session_state["t2i_priority_fields"] or [])
+    assert at.session_state["t2i_preset_z-image-turbo-4bit"] == "3:4 Portrait (768x1024)"

@@ -1240,13 +1240,14 @@ def _render_priority_control(
     return list(selected), level
 
 
-def _apply_conflict_fix(
+def _apply_single_fix_state(
+    prefix: str,
     field_prefix: str,
     persisted_fields_key: str,
     prompt_key: str,
+    model_key: str,
     fix: dict,
 ) -> None:
-    """Applies a single 1-click prompt conflict resolution in session state."""
     cur_fields = {
         k: (st.session_state.get(f"{field_prefix}_{k}") or "")
         for k in (fix.get("field_updates") or {})
@@ -1261,13 +1262,44 @@ def _apply_conflict_fix(
         st.session_state[prompt_key] = new_extra
         if "_persisted_prompts" in st.session_state:
             st.session_state["_persisted_prompts"][prompt_key] = new_extra
+
+    state_updates = fix.get("state_updates") or {}
+    if "body_type" in state_updates:
+        st.session_state[f"{prefix}_body_type"] = state_updates["body_type"]
+    if "aspect_preset" in state_updates and model_key:
+        st.session_state[f"{prefix}_preset_{model_key}"] = state_updates["aspect_preset"]
+    if "video_aspect_preset" in state_updates:
+        st.session_state["t2v_aspect_preset"] = state_updates["video_aspect_preset"]
+    if "remove_priority" in state_updates:
+        to_remove = set(state_updates["remove_priority"])
+        sel_key = f"{prefix}_priority_fields"
+        updated_prio = [k for k in (st.session_state.get(sel_key) or []) if k not in to_remove]
+        st.session_state[sel_key] = updated_prio
+        if "_priority_memory" in st.session_state:
+            st.session_state["_priority_memory"][sel_key] = list(updated_prio)
+
+
+def _apply_conflict_fix(
+    prefix: str,
+    field_prefix: str,
+    persisted_fields_key: str,
+    prompt_key: str,
+    model_key: str,
+    fix: dict,
+) -> None:
+    """Applies a single 1-click prompt conflict resolution in session state."""
+    _apply_single_fix_state(
+        prefix, field_prefix, persisted_fields_key, prompt_key, model_key, fix
+    )
     st.toast(f"Resolved: {fix['label']}")
 
 
 def _apply_all_conflict_fixes(
+    prefix: str,
     field_prefix: str,
     persisted_fields_key: str,
     prompt_key: str,
+    model_key: str,
     conflicts: list[dict],
 ) -> None:
     """Applies the primary recommended fix for every active prompt conflict."""
@@ -1276,21 +1308,9 @@ def _apply_all_conflict_fixes(
         fixes = conflict.get("fixes") or []
         if not fixes:
             continue
-        fix = fixes[0]
-        cur_fields = {
-            k: (st.session_state.get(f"{field_prefix}_{k}") or "")
-            for k in (fix.get("field_updates") or {})
-        }
-        cur_extra = str(st.session_state.get(prompt_key) or "")
-        new_fields, new_extra = apply_conflict_fix_to_values(cur_fields, cur_extra, fix)
-        for k, v in new_fields.items():
-            st.session_state[f"{field_prefix}_{k}"] = v or None
-            if "_persisted_prompts" in st.session_state:
-                st.session_state["_persisted_prompts"].setdefault(persisted_fields_key, {})[k] = v
-        if new_extra != cur_extra:
-            st.session_state[prompt_key] = new_extra
-            if "_persisted_prompts" in st.session_state:
-                st.session_state["_persisted_prompts"][prompt_key] = new_extra
+        _apply_single_fix_state(
+            prefix, field_prefix, persisted_fields_key, prompt_key, model_key, fixes[0]
+        )
         count += 1
     if count:
         st.toast(f"Auto-resolved {count} prompt conflict{'s' if count > 1 else ''}!")
@@ -1302,6 +1322,8 @@ def _render_conflict_resolver(
     persisted_fields_key: str,
     prompt_key: str,
     conflicts: list[dict],
+    *,
+    model_key: str = "",
 ) -> None:
     """Renders detected prompt conflicts with inline 1-click Resolve & Auto-Fix All actions."""
     if not conflicts:
@@ -1320,7 +1342,14 @@ def _render_conflict_resolver(
                     type="primary",
                     key=f"{prefix}_fix_all_conflicts",
                     on_click=_apply_all_conflict_fixes,
-                    args=(field_prefix, persisted_fields_key, prompt_key, conflicts),
+                    args=(
+                        prefix,
+                        field_prefix,
+                        persisted_fields_key,
+                        prompt_key,
+                        model_key,
+                        conflicts,
+                    ),
                 )
         for c_idx, conflict in enumerate(conflicts):
             st.warning(conflict["message"], icon=":material/warning:")
@@ -1334,7 +1363,14 @@ def _render_conflict_resolver(
                             type="secondary",
                             key=f"{prefix}_fix_{conflict['id']}_{fix['id']}_{c_idx}_{f_idx}",
                             on_click=_apply_conflict_fix,
-                            args=(field_prefix, persisted_fields_key, prompt_key, fix),
+                            args=(
+                                prefix,
+                                field_prefix,
+                                persisted_fields_key,
+                                prompt_key,
+                                model_key,
+                                fix,
+                            ),
                         )
 
 
@@ -1431,10 +1467,20 @@ def _render_t2i_page(
                     neg_prompt = merge_negative_prompts(neg_prompt, prio_neg)
                     st.caption(f"Auto priority negatives added: {prio_neg}")
             t2i_conflicts = detect_prompt_conflicts_detailed(
-                builder_values, extra_prompt, priority_fields=priority_fields
+                builder_values,
+                extra_prompt,
+                priority_fields=priority_fields,
+                body_type=body_type,
+                width=width,
+                height=height,
             )
             _render_conflict_resolver(
-                "t2i", "t2i_field", "t2i_fields", "t2i_prompt", t2i_conflicts
+                "t2i",
+                "t2i_field",
+                "t2i_fields",
+                "t2i_prompt",
+                t2i_conflicts,
+                model_key=model_key,
             )
         else:
             builder_values = dict(
@@ -2222,10 +2268,20 @@ def _render_t2v_page() -> None:
                     neg_prompt = merge_negative_prompts(neg_prompt, v_prio_neg)
                     st.caption(f"Auto priority negatives added: {v_prio_neg}")
             v_conflicts = detect_video_prompt_conflicts_detailed(
-                video_builder_values, video_prompt, is_i2v=bool(use_ref)
+                video_builder_values,
+                video_prompt,
+                is_i2v=bool(use_ref),
+                body_type=v_body_type,
+                width=width,
+                height=height,
             )
             _render_conflict_resolver(
-                "t2v", "t2v_field", "t2v_fields", "t2v_prompt", v_conflicts
+                "t2v",
+                "t2v_field",
+                "t2v_fields",
+                "t2v_prompt",
+                v_conflicts,
+                model_key=video_model_key,
             )
         else:
             video_builder_values = dict(

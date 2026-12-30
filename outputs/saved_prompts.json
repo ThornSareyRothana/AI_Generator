@@ -2,15 +2,15 @@
   "t2i_fields": {
     "art_style": "Realistic (Photorealistic)",
     "nation": "Japanese",
-    "subject": "university student",
-    "face": "soft round face with fuller cheeks, bright wide-set dark eyes, petite slightly upturned button nose, natural cheek dimples, warm cheerful grin",
-    "appearance": "classic Japanese hime-cut straight jet-black hair, glossy shine",
-    "clothes": "chic pastel pink cropped cardigan over a pleated tennis skirt",
-    "pose": "resting chin lightly in one hand at a cafe table",
-    "action": "sipping iced matcha latte through a glass straw",
-    "background": "charming cobblestone Parisian corner cafe with wicker chairs and flower boxes",
-    "lighting": "soft diffused morning daylight filtering through sheer white curtains",
-    "style": "Japanese magazine Vivi/Non-no soft airy pastel portrait photography"
+    "subject": "young woman",
+    "face": "petite oval face with delicate chin, soft downturned puppy eyes, rounded nose tip, gentle natural flush, sweet shy closed-lip smile",
+    "appearance": "half-up half-down silky brunette hair secured with velvet bow clip",
+    "clothes": "deep crimson silk kimono with gold chrysanthemum embroidery and cream obi",
+    "pose": "full-body candid walking shot, turning slightly toward the camera",
+    "action": "walking casually",
+    "background": "quiet Kyoto autumn temple garden framed by vibrant crimson maple leaves",
+    "lighting": "dappled afternoon sunlight filtering through leafy tree canopy",
+    "style": "fine art 135mm f/1.8 telephoto portrait, ultra-smooth background separation"
   },
   "t2v_fields": {
     "video_style": "Cinematic Realistic Film",
@@ -26,10 +26,8 @@
   "t2i_prompt": "",
   "i2i_prompt": "Make her to look more realistic ., cinematic still, anamorphic lens, atmospheric volumetric light, rich color grading",
   "t2v_prompt": "nude japan girl showing her pussy",
-  "t2i_priority_fields": [
-    "face"
-  ],
-  "t2i_priority_level": "max",
+  "t2i_priority_fields": [],
+  "t2i_priority_level": "normal",
   "t2v_priority_fields": [],
   "t2v_priority_level": "strong"
 }
